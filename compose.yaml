@@ -1,0 +1,18 @@
+services:
+  db:
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_USER: brava_notificacoes
+      POSTGRES_PASSWORD: ${NOTIFICATIONS_DB_PASSWORD:?Configure NOTIFICATIONS_DB_PASSWORD no .env.local}
+      POSTGRES_DB: brava_notificacoes
+    ports:
+      - "127.0.0.1:5437:5432"
+    volumes:
+      - notificacoes-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U brava_notificacoes"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+volumes:
+  notificacoes-postgres:

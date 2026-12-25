@@ -1,0 +1,186 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { randomUUID } from 'node:crypto';
+import * as nodemailer from 'nodemailer';
+import * as webpush from 'web-push';
+import { Db } from './db';
+import { audienceSchema, categoryGroup, channelsSchema, routeFor } from './contracts';
+
+type Recipient = { id: string; email: string | null; nome: string | null; setor: string | null };
+type Membership = { userId: string; active: boolean; planId: string | null };
+type Page<T> = { items: T[]; nextCursor: string | null };
+type Context = { kind: 'due'; associationId: string; due: string } | { kind: 'ticket'; ticketId: string; date: string };
+const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+const plusDays = (date: string, n: number) => { const d = new Date(`${date}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0,10); };
+
+@Injectable()
+export class WorkerService {
+  private readonly logger = new Logger(WorkerService.name);
+  constructor(private readonly db: Db) {}
+  private async internal<T>(base: string, path: string, body?: unknown, missingOk = false): Promise<T | null> {
+    const res = await fetch(`${base.replace(/\/$/, '')}${path}`, { method: body ? 'POST' : 'GET', headers: { 'x-notifications-key': process.env.NOTIFICATIONS_INTERNAL_SECRET!, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, redirect: 'error', signal: AbortSignal.timeout(15000) });
+    if (missingOk && res.status === 404) return null;
+    if (!res.ok) throw new Error(`Serviço interno indisponível (${res.status}).`);
+    return await res.json() as T;
+  }
+  private auth<T>(path: string, missingOk = false) { return this.internal<T>(process.env.AUTH_API_URL!, path, undefined, missingOk); }
+  private brava<T>(path: string, body?: unknown) { return this.internal<T>(process.env.BRAVA_API_URL!, path, body); }
+
+  private async createIndividual(data: { recipientId: string; title: string; message: string; category: keyof typeof categoryGroup; icon?: string; destination: string; channels: { app: boolean; email: boolean; push: boolean }; campaignId?: string; autoKey?: string; context?: Context }) {
+    const group = categoryGroup[data.category];
+    const preference = await this.db.preference.findUnique({ where: { userId_category: { userId: data.recipientId, category: group } } });
+    const visible = data.channels.app && (preference?.app ?? true);
+    const email = data.channels.email && (preference?.email ?? false);
+    const push = data.channels.push && (preference?.push ?? false);
+    if (!visible && !email && !push) return;
+    const subscriptions = push ? await this.db.pushSubscription.findMany({ where: { userId: data.recipientId }, select: { id: true } }) : [];
+    await this.db.$transaction(async tx => {
+      const create = { recipientId: data.recipientId, title: data.title, message: data.message, category: data.category, icon: data.icon ?? 'brava', destination: data.destination, visible, campaignId: data.campaignId, autoKey: data.autoKey, context: data.context as Prisma.InputJsonValue | undefined };
+      let row;
+      if (data.autoKey) row = await tx.inboxNotification.upsert({ where: { autoKey: data.autoKey }, create, update: {} });
+      else if (data.campaignId) row = await tx.inboxNotification.upsert({ where: { campaignId_recipientId: { campaignId: data.campaignId, recipientId: data.recipientId } }, create, update: {} });
+      else throw new Error('Chave de idempotência obrigatória.');
+      const deliveries = [...(email ? [{ notificationId: row.id, channel: 'email', targetId: '' }] : []), ...subscriptions.map(sub => ({ notificationId: row.id, channel: 'push', targetId: sub.id }))];
+      if (deliveries.length) await tx.delivery.createMany({ data: deliveries, skipDuplicates: true });
+    });
+  }
+  async processCampaign() {
+    const now = new Date();
+    const row = await this.db.campaign.findFirst({ where: { OR: [{ status: 'agendada', scheduledAt: { lte: now } }, { status: 'processando', leaseUntil: { lt: now } }] }, orderBy: [{ scheduledAt: 'asc' }, { id: 'asc' }] });
+    if (!row) return false;
+    const leaseId = randomUUID();
+    const claimed = await this.db.campaign.updateMany({ where: { id: row.id, OR: [{ status: 'agendada', scheduledAt: { lte: now } }, { status: 'processando', leaseUntil: { lt: now } }] }, data: { status: 'processando', leaseId, leaseUntil: new Date(Date.now() + 120000), error: null } });
+    if (!claimed.count) return false;
+    try {
+      const audience = audienceSchema.parse(row.audience); const channels = channelsSchema.parse(row.channels);
+      const users = await this.auth<Page<Recipient>>(`/internal/notificacoes/destinatarios${row.cursor ? `?cursor=${encodeURIComponent(row.cursor)}` : ''}`);
+      if (!users) throw new Error('Fonte de destinatários indisponível.');
+      const memberships = users.items.length ? await this.brava<{ items: Membership[] }>('/internal/notificacoes/associacoes', { ids: users.items.map(u => u.id) }) : { items: [] };
+      if (!memberships) throw new Error('Fonte de associações indisponível.');
+      const byId = new Map(memberships.items.map(m => [m.userId, m]));
+      for (const user of users.items) {
+        const member = byId.get(user.id);
+        const matches = audience.type === 'todos' || (audience.type === 'nao_socios' && !member?.active) || (audience.type === 'socios' && !!member?.active) || (audience.type === 'plano' && !!member?.active && member.planId === audience.planId) || (audience.type === 'setor' && user.setor === audience.setor);
+        if (matches) await this.createIndividual({ recipientId: user.id, campaignId: row.id, title: row.title, message: row.message, category: row.category as keyof typeof categoryGroup, icon: row.icon, destination: row.destination, channels });
+      }
+      await this.db.campaign.updateMany({ where: { id: row.id, leaseId }, data: users.nextCursor ? { cursor: users.nextCursor, status: 'agendada', leaseId: null, leaseUntil: null } : { status: 'processada', sentAt: new Date(), cursor: null, leaseId: null, leaseUntil: null } });
+      return true;
+    } catch {
+      await this.db.campaign.updateMany({ where: { id: row.id, leaseId }, data: { status: 'agendada', scheduledAt: new Date(Date.now() + 60000), leaseId: null, leaseUntil: null, error: 'Falha ao processar público; nova tentativa programada.' } });
+      return false;
+    }
+  }
+  async automaticDue() {
+    const date = today(); let cursor: string | null = null; let pages = 0;
+    do {
+      const data: Page<{ associationId: string; userId: string; plan: string; due: string }> | null = await this.brava(`/internal/notificacoes/vencimentos?date=${date}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+      if (!data) throw new Error('Vencimentos indisponíveis.');
+      for (const item of data.items) {
+        const user = await this.auth<Recipient>(`/internal/notificacoes/destinatarios/${encodeURIComponent(item.userId)}`, true);
+        if (!user || !item.due) continue;
+        const days = item.due === date ? 0 : item.due === plusDays(date,5) ? 5 : 10;
+        const when = item.due.split('-').reverse().join('/');
+        await this.createIndividual({ recipientId: item.userId, autoKey: `vencimento:${item.associationId}:${item.due}:${days}`, title: days ? `Seu plano vence em ${days} dias` : 'Seu plano vence hoje', message: `O plano ${item.plan} vence em ${when}. Acesse os pagamentos para conferir.`, category: 'cobranca', destination: 'pagamentos', channels: { app: true, email: true, push: true }, context: { kind: 'due', associationId: item.associationId, due: item.due } });
+      }
+      cursor = data.nextCursor; pages++;
+    } while (cursor && pages < 1000);
+    if (cursor) throw new Error('Limite de processamento de vencimentos excedido.');
+  }
+  async automaticTickets() {
+    const date = today(); let cursor: string | null = null; let pages = 0;
+    do {
+      const data: Page<{ id: string; userId: string; nome: string; tipo: string }> | null = await this.brava(`/internal/notificacoes/ingressos?date=${date}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+      if (!data) throw new Error('Ingressos indisponíveis.');
+      for (const item of data.items) {
+        if (!await this.auth<Recipient>(`/internal/notificacoes/destinatarios/${encodeURIComponent(item.userId)}`, true)) continue;
+        await this.createIndividual({ recipientId: item.userId, autoKey: `ingresso:${item.id}:${date}`, title: 'Seu ingresso está disponível', message: `Hoje é dia de ${item.nome}. Acesse Meus ingressos para apresentar seu código.`, category: 'ingresso', destination: 'ingressos', channels: { app: true, email: true, push: true }, context: { kind: 'ticket', ticketId: item.id, date } });
+      }
+      cursor = data.nextCursor; pages++;
+    } while (cursor && pages < 1000);
+    if (cursor) throw new Error('Limite de processamento de ingressos excedido.');
+  }
+  async automaticActivities() {
+    const state = await this.db.jobState.findUnique({ where: { key: 'atividades:watermark' } });
+    if (!state) { await this.db.jobState.upsert({ where: { key: 'atividades:watermark' }, create: { key: 'atividades:watermark', value: new Date().toISOString() }, update: {} }); return; }
+    const until = new Date();
+    const since = new Date(new Date(state.value).getTime() - 1000).toISOString();
+    for (const type of ['evento', 'caravana'] as const) {
+      let cursor: string | null = null; let pages = 0;
+      do {
+        const data: { items: { id: string; nome: string; publicadoEm: string }[]; nextCursor: string | null } | null = await this.brava(`/internal/notificacoes/atividades?type=${type}&since=${encodeURIComponent(since)}&until=${encodeURIComponent(until.toISOString())}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+        if (!data) throw new Error('Atividades indisponíveis.');
+        for (const item of data.items) {
+          if (new Date(item.publicadoEm) > until) continue;
+          const autoKey = `${type}:${item.id}:${item.publicadoEm}`;
+          await this.db.campaign.upsert({ where: { autoKey }, create: { autoKey, title: type === 'evento' ? 'Novo evento da torcida' : 'Nova caravana da torcida', message: `${item.nome} está disponível. Confira os detalhes no aplicativo.`, category: type, destination: type === 'evento' ? 'eventos' : 'caravanas', audience: { type: 'socios' }, channels: { app: true, email: true, push: true }, actorId: 'sistema', status: 'agendada', scheduledAt: new Date() }, update: {} });
+        }
+        cursor = data.nextCursor; pages++;
+      } while (cursor && pages < 1000);
+      if (cursor) throw new Error('Limite de atividades excedido.');
+    }
+    await this.db.jobState.update({ where: { key: 'atividades:watermark' }, data: { value: until.toISOString() } });
+  }
+  private async isStillRelevant(context: Prisma.JsonValue | null, userId: string) {
+    if (!context || typeof context !== 'object' || Array.isArray(context)) return true;
+    if (context.kind === 'due' && typeof context.associationId === 'string' && typeof context.due === 'string') {
+      const current = await this.brava<{ active: boolean; userId: string; due: string | null }>(`/internal/notificacoes/associacao/${encodeURIComponent(context.associationId)}`);
+      return !!current && current.active && current.userId === userId && current.due === context.due;
+    }
+    if (context.kind === 'ticket' && typeof context.ticketId === 'string' && typeof context.date === 'string') {
+      const current = await this.brava<{ valid: boolean; userId: string }>(`/internal/notificacoes/ingresso/${encodeURIComponent(context.ticketId)}?date=${encodeURIComponent(context.date)}`);
+      return !!current && current.valid && current.userId === userId && context.date === today();
+    }
+    return false;
+  }
+  async processDelivery() {
+    const now = new Date();
+    const row = await this.db.delivery.findFirst({ where: { OR: [{ status: 'pendente', nextAttemptAt: { lte: now } }, { status: 'processando', leaseUntil: { lt: now } }] }, orderBy: [{ nextAttemptAt: 'asc' }, { id: 'asc' }], include: { notification: true } });
+    if (!row) return false;
+    const leaseId = randomUUID();
+    const claimed = await this.db.delivery.updateMany({ where: { id: row.id, OR: [{ status: 'pendente', nextAttemptAt: { lte: now } }, { status: 'processando', leaseUntil: { lt: now } }] }, data: { status: 'processando', leaseId, leaseUntil: new Date(Date.now() + 60000), attempts: { increment: 1 } } });
+    if (!claimed.count) return false;
+    try {
+      const notification = row.notification;
+      const user = await this.auth<Recipient>(`/internal/notificacoes/destinatarios/${encodeURIComponent(notification.recipientId)}`, true);
+      const group = categoryGroup[notification.category as keyof typeof categoryGroup];
+      const pref = group ? await this.db.preference.findUnique({ where: { userId_category: { userId: notification.recipientId, category: group } } }) : null;
+      if (!user || notification.canceledAt || !group || !pref?.[row.channel as 'push' | 'email'] || !(await this.isStillRelevant(notification.context, notification.recipientId))) {
+        await this.db.delivery.updateMany({ where: { id: row.id, leaseId }, data: { status: 'cancelada', leaseId: null, leaseUntil: null } }); return true;
+      }
+      if ((row.channel === 'email' && (!process.env.SMTP_HOST || !process.env.SMTP_FROM || !process.env.FAN_APP_URL)) || (row.channel === 'push' && (!process.env.VAPID_PUBLIC_KEY || !process.env.VAPID_PRIVATE_KEY || !process.env.VAPID_SUBJECT))) {
+        await this.db.delivery.updateMany({ where: { id: row.id, leaseId }, data: { status: 'pendente', attempts: row.attempts, nextAttemptAt: new Date(Date.now() + 900000), lastError: 'Canal não configurado.', leaseId: null, leaseUntil: null } }); return true;
+      }
+      if (row.channel === 'email') {
+        if (!user.email) { await this.db.delivery.updateMany({ where: { id: row.id, leaseId }, data: { status: 'cancelada', lastError: 'Destinatário sem e-mail.', leaseId: null, leaseUntil: null } }); return true; }
+        if (!process.env.SMTP_HOST || !process.env.SMTP_FROM) throw new Error('E-mail não configurado.');
+        const port = Number(process.env.SMTP_PORT || 587);
+        const transport = nodemailer.createTransport({ host: process.env.SMTP_HOST, port, secure: port === 465, requireTLS: port !== 465, ...(process.env.SMTP_USER ? { auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASSWORD } } : {}), connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 15000 });
+        const appUrl = (process.env.FAN_APP_URL || '').replace(/\/$/, '');
+        await transport.sendMail({ from: process.env.SMTP_FROM, to: user.email, subject: notification.title, text: `${notification.message}\n\n${appUrl}${routeFor(notification.destination)}` });
+      } else if (row.channel === 'push') {
+        const sub = await this.db.pushSubscription.findUnique({ where: { id: row.targetId } });
+        if (!sub || sub.userId !== user.id) { await this.db.delivery.updateMany({ where: { id: row.id, leaseId }, data: { status: 'cancelada', leaseId: null, leaseUntil: null } }); return true; }
+        if (!process.env.VAPID_PUBLIC_KEY || !process.env.VAPID_PRIVATE_KEY || !process.env.VAPID_SUBJECT) throw new Error('Push não configurado.');
+        webpush.setVapidDetails(process.env.VAPID_SUBJECT, process.env.VAPID_PUBLIC_KEY, process.env.VAPID_PRIVATE_KEY);
+        try { await webpush.sendNotification({ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } }, JSON.stringify({ title: notification.title, message: notification.message, icon: notification.icon, destination: routeFor(notification.destination), id: notification.id }), { TTL: 3600, timeout: 15000 }); }
+        catch (err) { if ([404,410].includes((err as { statusCode?: number }).statusCode ?? 0)) { await this.db.pushSubscription.deleteMany({ where: { id: sub.id, userId: user.id } }); await this.db.delivery.updateMany({ where: { id: row.id, leaseId }, data: { status: 'cancelada', lastError: 'Dispositivo indisponível.', leaseId: null, leaseUntil: null } }); return true; } throw err; }
+      } else throw new Error('Canal desconhecido.');
+      await this.db.delivery.updateMany({ where: { id: row.id, leaseId }, data: { status: 'enviada', sentAt: new Date(), lastError: null, leaseId: null, leaseUntil: null } });
+      return true;
+    } catch {
+      const attempts = row.attempts + 1;
+      await this.db.delivery.updateMany({ where: { id: row.id, leaseId }, data: { status: attempts >= 5 ? 'falhou' : 'pendente', nextAttemptAt: new Date(Date.now() + Math.min(3600000, 60000 * 2 ** attempts)), lastError: 'Não foi possível entregar; verifique o canal e sua configuração.', leaseId: null, leaseUntil: null } });
+      return true;
+    }
+  }
+  async tick() {
+    const failures: string[] = [];
+    for (const [name, fn] of [['atividades', () => this.automaticActivities()], ['vencimentos', () => this.automaticDue()], ['ingressos', () => this.automaticTickets()]] as const) {
+      try { await fn(); } catch { failures.push(name); this.logger.warn(`Falha ao processar ${name}.`); }
+    }
+    let campaigns = 0; let deliveries = 0;
+    for (let i = 0; i < 10; i++) { if (!(await this.processCampaign())) break; campaigns++; }
+    for (let i = 0; i < 50; i++) { if (!(await this.processDelivery())) break; deliveries++; }
+    return { campaigns, deliveries, failures };
+  }
+}

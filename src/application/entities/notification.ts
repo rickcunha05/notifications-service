@@ -17,7 +17,6 @@ export class Notification {
     constructor(props: Replace<NotificationProps, { createdAt?: Date }>, id?: string) {
         // O createdAt deixa de ser obrigatório e passa ser opcional, porém utilizando replace conseguimos sempre a data e hora atual
         this._id = id ?? randomUUID();
-        this._id = randomUUID();
         this.props = {
             ...props,
             createdAt: props.createdAt ?? new Date(),

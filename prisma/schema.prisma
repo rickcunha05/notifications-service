@@ -1,15 +1,12 @@
-// This is your Prisma schema file,
-// learn more about it in the docs: https://pris.ly/d/prisma-schema
-
 generator client {
   provider = "prisma-client-js"
 }
-
 datasource db {
-  provider = "sqlite"
+  provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
+// Tabela legado preservada no contrato do projeto antigo; dados SQLite não são importados automaticamente.
 model Notification {
   id          String    @id
   recipientId String
@@ -18,6 +15,95 @@ model Notification {
   readAt      DateTime?
   canceledAt  DateTime?
   createdAt   DateTime  @default(now())
-
   @@index([recipientId])
+}
+
+model Campaign {
+  id          String    @id @default(uuid())
+  title       String
+  message     String
+  category    String
+  icon        String    @default("brava")
+  destination String
+  audience    Json
+  channels    Json
+  status      String    @default("rascunho")
+  scheduledAt DateTime?
+  actorId     String
+  autoKey     String?   @unique
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  sentAt      DateTime?
+  error       String?
+  cursor      String?
+  leaseUntil  DateTime?
+  leaseId     String?
+  notifications InboxNotification[]
+  @@index([status, scheduledAt])
+}
+
+model InboxNotification {
+  id          String    @id @default(uuid())
+  recipientId String
+  campaignId  String?
+  autoKey     String?   @unique
+  context     Json?
+  title       String
+  message     String
+  category    String
+  icon        String    @default("brava")
+  destination String
+  visible     Boolean   @default(true)
+  readAt      DateTime?
+  canceledAt  DateTime?
+  createdAt   DateTime  @default(now())
+  campaign    Campaign? @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  deliveries  Delivery[]
+  @@unique([campaignId, recipientId])
+  @@index([recipientId, createdAt, id])
+  @@index([recipientId, readAt, canceledAt])
+}
+
+model Preference {
+  userId    String
+  category  String
+  app       Boolean  @default(true)
+  push      Boolean  @default(false)
+  email     Boolean  @default(false)
+  updatedAt DateTime @updatedAt
+  @@id([userId, category])
+}
+
+model PushSubscription {
+  id        String   @id @default(uuid())
+  userId    String
+  endpoint  String   @unique
+  p256dh    String
+  auth      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([userId])
+}
+
+model Delivery {
+  id             String            @id @default(uuid())
+  notificationId String
+  channel        String
+  targetId       String            @default("")
+  status         String            @default("pendente")
+  attempts       Int               @default(0)
+  nextAttemptAt  DateTime          @default(now())
+  leaseUntil     DateTime?
+  leaseId        String?
+  sentAt         DateTime?
+  lastError      String?
+  notification   InboxNotification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+  @@unique([notificationId, channel, targetId])
+  @@index([status, nextAttemptAt])
+}
+
+model JobState {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
 }
