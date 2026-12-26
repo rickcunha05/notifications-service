@@ -2,6 +2,10 @@
 
 API NestJS/Prisma separada para campanhas, caixa de entrada, preferências, avisos automáticos, e-mail e push. A Auth API continua responsável pelas contas e a Brava API pelos planos e atividades; este serviço consulta as duas por interfaces internas autenticadas.
 
+## Domínios oficiais
+
+O serviço atende em `https://notifications.bravailha.com.br`. Em produção usa `AUTH_API_URL=https://auth.bravailha.com.br`, `BRAVA_API_URL=https://api.bravailha.com.br` e `FAN_APP_URL=https://areasocio.bravailha.com.br`. O CORS aceita o domínio raiz e os sites Área do Sócio, Admin e Loja. Em Preview, os três sites usam o prefixo `dev-`.
+
 ## Ambiente local
 
 Requisitos: Node.js 22.17 ou superior na versão 22, npm, Docker e as três APIs. Esta API usa a porta 3002 e um PostgreSQL próprio na porta 5437. A porta 5436 pertence ao PostgreSQL da Sports API. Os projetos Auth e Brava usam suas configurações locais existentes.
