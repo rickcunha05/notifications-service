@@ -34,6 +34,15 @@ async function request(path: string, body?: object) {
   });
 }
 
+// Consulta autenticada e sem envio. Não devolve o conteúdo de nenhuma mensagem.
+export async function checkOneSignalAccess() {
+  const config = pushConfig();
+  if (config?.provider !== 'onesignal') return false;
+  const response = await request('notifications?app_id=' + config.appId + '&limit=1');
+  await response.body?.cancel();
+  return response.status === 200;
+}
+
 // Compara a inscrição do SDK com a que pertence ao app. O token nunca vai para o banco.
 export async function verifyDevice(config: Config, input: {
   subscriptionId: string; oneSignalId: string; token: string;

@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import * as nodemailer from 'nodemailer';
 import * as webpush from 'web-push';
-import { pushConfig, sendOneSignal } from './onesignal';
+import { checkOneSignalAccess, pushConfig, sendOneSignal } from './onesignal';
 import { Db } from './db';
 import { audienceSchema, categoryGroup, channelsSchema, routeFor } from './contracts';
 
@@ -51,7 +51,7 @@ export class WorkerService {
       if (deliveries.length) await tx.delivery.createMany({ data: deliveries, skipDuplicates: true });
     });
   }
-  async processCampaign() {
+  async processCampaign(failures?: string[]) {
     const now = new Date();
     const row = await this.db.campaign.findFirst({ where: { OR: [{ status: 'agendada', scheduledAt: { lte: now } }, { status: 'processando', leaseUntil: { lt: now } }] }, orderBy: [{ scheduledAt: 'asc' }, { id: 'asc' }] });
     if (!row) return false;
@@ -73,6 +73,7 @@ export class WorkerService {
       await this.db.campaign.updateMany({ where: { id: row.id, leaseId }, data: users.nextCursor ? { cursor: users.nextCursor, status: 'agendada', leaseId: null, leaseUntil: null } : { status: 'processada', sentAt: new Date(), cursor: null, leaseId: null, leaseUntil: null } });
       return true;
     } catch {
+      failures?.push('campanhas');
       await this.db.campaign.updateMany({ where: { id: row.id, leaseId }, data: { status: 'agendada', scheduledAt: new Date(Date.now() + 60000), leaseId: null, leaseUntil: null, error: 'Falha ao processar público; nova tentativa programada.' } });
       return false;
     }
@@ -139,7 +140,7 @@ export class WorkerService {
     }
     return false;
   }
-  async processDelivery() {
+  async processDelivery(failures?: string[]) {
     const now = new Date();
     const row = await this.db.delivery.findFirst({ where: { OR: [{ status: 'pendente', nextAttemptAt: { lte: now } }, { status: 'processando', leaseUntil: { lt: now } }] }, orderBy: [{ nextAttemptAt: 'asc' }, { id: 'asc' }], include: { notification: true } });
     if (!row) return false;
@@ -188,18 +189,68 @@ export class WorkerService {
       return true;
     } catch {
       const attempts = row.attempts + 1;
+      if (attempts >= 5 && !failures?.includes('entregas')) failures?.push('entregas');
       await this.db.delivery.updateMany({ where: { id: row.id, leaseId }, data: { status: attempts >= 5 ? 'falhou' : 'pendente', nextAttemptAt: new Date(Date.now() + Math.min(3600000, 60000 * 2 ** attempts)), lastError: 'Não foi possível entregar; verifique o canal e sua configuração.', leaseId: null, leaseUntil: null } });
       return true;
     }
   }
+  // Não chama tick, não avança o marcador de atividades e não cria registros.
+  async check() {
+    const now = new Date();
+    const date = today();
+    const [auth, core, onesignal, database, reminders] = await Promise.all([
+      this.auth<Page<Recipient>>('/internal/notificacoes/destinatarios')
+        .then(result => Array.isArray(result?.items)).catch(() => false),
+      this.brava<{ items: Membership[] }>('/internal/notificacoes/associacoes', { ids: [] })
+        .then(result => Array.isArray(result?.items)).catch(() => false),
+      checkOneSignalAccess().catch(() => false),
+      Promise.all([
+        this.db.jobState.findUnique({ where: { key: 'atividades:watermark' } }),
+        this.db.campaign.count({ where: { OR: [
+          { status: 'agendada', scheduledAt: { lte: now } },
+          { status: 'processando', leaseUntil: { lt: now } },
+        ] } }),
+        this.db.delivery.count({ where: { OR: [
+          { status: 'pendente', nextAttemptAt: { lte: now } },
+          { status: 'processando', leaseUntil: { lt: now } },
+        ] } }),
+        this.db.oneSignalSubscription.findFirst({ select: { id: true } }),
+      ]).catch(() => null),
+      Promise.all(['vencimentos', 'ingressos'].map(async source => {
+        const data = await this.brava<Page<unknown>>('/internal/notificacoes/' + source + '?date=' + date);
+        if (!Array.isArray(data?.items)) throw new Error('Lembretes indisponíveis.');
+        return data.items.length > 0;
+      })).catch(() => null),
+    ]);
+    const watermark = database?.[0]?.value;
+    const since = watermark ? Date.parse(watermark) : NaN;
+    const activities = core && Number.isFinite(since)
+      ? await Promise.all(['evento', 'caravana'].map(async type => {
+          const query = new URLSearchParams({
+            type, since: new Date(since - 1000).toISOString(), until: now.toISOString(),
+          });
+          const data = await this.brava<Page<unknown>>('/internal/notificacoes/atividades?' + query);
+          if (!Array.isArray(data?.items)) throw new Error('Atividades indisponíveis.');
+          return data.items.length > 0;
+        })).catch(() => null)
+      : null;
+    return {
+      checks: { auth, core, onesignal, database: Boolean(database), activities: Boolean(activities), reminders: Boolean(reminders) },
+      campaigns: database?.[1] ?? null,
+      deliveries: database?.[2] ?? null,
+      hasPublications: activities?.some(Boolean) ?? null,
+      hasReminders: reminders?.some(Boolean) ?? null,
+    };
+  }
+
   async tick() {
     const failures: string[] = [];
     for (const [name, fn] of [['atividades', () => this.automaticActivities()], ['vencimentos', () => this.automaticDue()], ['ingressos', () => this.automaticTickets()]] as const) {
       try { await fn(); } catch { failures.push(name); this.logger.warn(`Falha ao processar ${name}.`); }
     }
     let campaigns = 0; let deliveries = 0;
-    for (let i = 0; i < 10; i++) { if (!(await this.processCampaign())) break; campaigns++; }
-    for (let i = 0; i < 50; i++) { if (!(await this.processDelivery())) break; deliveries++; }
+    for (let i = 0; i < 10; i++) { if (!(await this.processCampaign(failures))) break; campaigns++; }
+    for (let i = 0; i < 50; i++) { if (!(await this.processDelivery(failures))) break; deliveries++; }
     return { campaigns, deliveries, failures };
   }
 }

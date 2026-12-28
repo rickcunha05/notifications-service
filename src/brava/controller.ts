@@ -65,6 +65,9 @@ export class NotificationsController {
 @SkipThrottle()
 export class JobsController {
   constructor(private readonly worker: WorkerService) {}
+  @Get('check') @UseGuards(JobGuard)
+  @ApiOperation({ summary: 'Verificar conexões e pendências sem processar a fila' })
+  check() { return this.worker.check(); }
   @Post('tick') @HttpCode(200) @UseGuards(JobGuard)
   @ApiOperation({ summary: 'Processar lote de campanhas e entregas; requer segredo de job' })
   tick() { return this.worker.tick(); }

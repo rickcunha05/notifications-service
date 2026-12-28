@@ -47,14 +47,23 @@ Para a instalação local, `VAPID_PUBLIC_KEY` e `VAPID_PRIVATE_KEY` já foram ge
 
 Nenhum ambiente publicado é alterado automaticamente. Crie o banco PostgreSQL separado e defina as variáveis de `.env.example` no ambiente de implantação da API de notificações; configure os segredos correspondentes nas outras APIs e as URLs dos frontends. Execute as migrations desse banco conscientemente, apontando `DATABASE_URL` para ele apenas durante o comando.
 
-Em produção, não dependa do temporizador local em funções sem servidor. Configure um agendador externo recorrente para fazer `GET` ou `POST` em `/internal/jobs/tick` com `Authorization: Bearer <NOTIFICATIONS_JOB_SECRET>`. Use HTTPS, proteja o segredo e monitore falhas; sem esse agendador campanhas, lembretes e entregas não serão processados. A frequência deve ser compatível com o plano do provedor e com o volume esperado. O serviço processa lotes e tenta novamente falhas de envio; confirme a entrega real durante a homologação.
+O fluxo [Fila de notificações](.github/workflows/notificacoes.yml) chama a API de produção pelo GitHub Actions. O [Cron da Vercel Hobby](https://vercel.com/docs/cron-jobs/usage-and-pricing) permite apenas uma execução diária por tarefa. Deixe `NOTIFICATIONS_LOCAL_WORKER=false` na Vercel e evite manter dois agendadores ativos.
 
-Para usar o Cron da Vercel, configure também `CRON_SECRET` com o mesmo valor de `NOTIFICATIONS_JOB_SECRET` e a rota do job em `vercel.json`. No plano Hobby, o Cron é limitado a uma execução por dia e não atende a campanhas com horário preciso; consulte os [limites oficiais](https://vercel.com/docs/schedules/cron-jobs/usage-and-pricing). Para envios mais frequentes, use um agendador compatível ou infraestrutura que mantenha um worker ativo.
+1. Publique a API e o fluxo na branch `master` de `rickcunha05/notifications-service`. A agenda começa desativada.
+2. Em **Settings → Secrets and variables → Actions → Secrets**, cadastre `NOTIFICATIONS_JOB_SECRET` com o valor da mesma variável na API de produção, sem prefixo e sem aspas. O script adiciona o prefixo Bearer. Mantenha a chave do OneSignal e os segredos internos das APIs fora do Actions.
+3. Em **Actions → Fila de notificações → Run workflow**, selecione `master`. Essa execução sempre chama `GET /internal/jobs/check`. Ela verifica o banco, a Auth, a Brava API e o acesso de leitura ao OneSignal. Nenhuma campanha é criada e a fila permanece intacta.
+4. Confira os totais de campanhas e entregas prontas. Verifique também se há publicações desde a última coleta ou vencimentos e ingressos elegíveis hoje. Esses registros podem gerar avisos mesmo com a fila vazia. Os indicadores de existência podem incluir avisos já tratados. A entrega depende das preferências e dos dispositivos. O log do repositório público exibe apenas um resumo operacional.
+5. Para liberar **envios reais**, em **Settings → Secrets and variables → Actions → Variables**, crie a variável de repositório `NOTIFICATIONS_SCHEDULE_ENABLED` com valor `true`. Para pausar as próximas execuções, troque para `false`. Uma execução já iniciada pode terminar.
+
+A agenda solicita `POST /internal/jobs/tick` a cada cinco minutos, com até 10 páginas de campanhas e 50 tentativas de entrega por execução. O [GitHub Actions](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) pode atrasar execuções e desativa agendamentos em repositórios públicos após 60 dias sem atividade. Monitore o histórico e confirme o recebimento em um aparelho autorizado. O diagnóstico não comprova a entrega.
+
+Para HTTP 401, confira a chave do agendador nos dois serviços. Para HTTP 404, confira a versão publicada da API. Se o diagnóstico indicar uma integração com falha, revise as variáveis da API e os logs da Vercel antes de ativar. Falhas parciais sinalizadas pelo processamento também deixam a execução em erro. Confira o estado da fila antes de repetir qualquer envio.
 
 ## Verificação
 
 ```powershell
 npm test -- --runInBand
+npm run test:agendador
 npm run test:e2e
 npm run test:integration:local
 ```

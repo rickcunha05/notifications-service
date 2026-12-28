@@ -18,6 +18,7 @@ describe('Notificações — segurança, entrega e agendamentos', () => {
   const extraDues: { associationId:string; userId:string; plan:string; due:string }[] = [];
   const users = [{ id:'fan-1', email:'fan@example.test', nome:'Ana', setor:'marketing' }, { id:'fan-2', email:'fan2@example.test', nome:'Bia', setor:null }];
   beforeAll(async () => {
+    process.env.NOTIFICATIONS_LOCAL_WORKER = 'false';
     auth = createServer((req,res) => {
       res.setHeader('content-type','application/json');
       if (req.url === '/me') { const id = req.headers.authorization?.split(' ')[1]?.split('.')[0]; if (!['admin','fan-1','fan-2'].includes(id || '')) { res.writeHead(401).end('{}'); return; } res.end(JSON.stringify({ id, rolesAdmin: id === 'admin' ? ['admin'] : [] })); return; }
@@ -52,6 +53,41 @@ describe('Notificações — segurança, entrega e agendamentos', () => {
   });
   afterAll(async () => { await app?.close(); auth?.closeAllConnections(); brava?.closeAllConnections(); await Promise.all([new Promise<void>(r=>auth.close(()=>r())),new Promise<void>(r=>brava.close(()=>r()))]); });
   const campaign = { title:'Campanha teste',message:'Mensagem da torcida',category:'campanha',icon:'caravana',destination:'eventos',audience:{type:'socios'},channels:{app:true,email:true,push:true},scheduledAt:null,publicar:true };
+  it('verifica o agendador com segredo, sem gerar avisos nem avançar a fila', async () => {
+    const check = () => request(app.getHttpServer()).get('/internal/jobs/check');
+    await check().expect(401);
+    await check().set('Authorization', authHeader('admin')).expect(401);
+    const previous = process.env;
+    process.env = { ...previous, PUSH_PROVIDER: 'onesignal',
+      ONESIGNAL_APP_ID: '382827da-07cd-4251-b0f0-73481edb48d9',
+      ONESIGNAL_API_KEY: 'fixture', FAN_APP_URL: 'https://dev-areasocio.bravailha.com.br' };
+    const original = global.fetch;
+    const calls: string[] = [];
+    const spy = jest.spyOn(global,'fetch').mockImplementation(async (url, init) => {
+      if (!String(url).startsWith('https://api.onesignal.com/')) return original(String(url), init);
+      calls.push(String(init?.method));
+      return Response.json({ notifications: [] });
+    });
+    const state = () => db.jobState.findUnique({ where: { key: 'atividades:watermark' } });
+    try {
+      const before = await state();
+      const result = await check().set('Authorization', 'Bearer ' + jobSecret).expect(200);
+      expect(result.body).toEqual({
+        checks: { database:true, auth:true, core:true, activities:true, reminders:true, onesignal:true },
+        campaigns:0, deliveries:0, hasPublications:false, hasReminders:true,
+      });
+      process.env.NOTIFICATIONS_INTERNAL_SECRET = 'incorreto';
+      const failed = await check().set('Authorization', 'Bearer ' + jobSecret).expect(200);
+      expect(failed.body.checks).toMatchObject({ auth:false, core:false, activities:false, reminders:false });
+      expect(calls).toEqual(['GET', 'GET']);
+      expect(await state()).toEqual(before);
+      expect(await db.inboxNotification.count()).toBe(0);
+      expect(await db.delivery.count()).toBe(0);
+      expect(await db.campaign.count()).toBe(0);
+      expect(mockSendMail).not.toHaveBeenCalled();
+      expect(mockSendPush).not.toHaveBeenCalled();
+    } finally { spy.mockRestore(); process.env = previous; }
+  });
   it('ativa somente os grupos escolhidos e salva as preferências com o dispositivo', async () => {
     const auth = authHeader('fan-2');
     const root = '/me/notificacoes';
@@ -89,7 +125,7 @@ describe('Notificações — segurança, entrega e agendamentos', () => {
     expect((await request(app.getHttpServer()).post('/me/notificacoes/dispositivos/verificar').set('Authorization',authHeader('fan-1')).send(device).expect(200)).body.subscribed).toBe(true);
     expect((await request(app.getHttpServer()).post('/me/notificacoes/dispositivos/verificar').set('Authorization',authHeader('fan-2')).send(device).expect(200)).body.subscribed).toBe(false);
     const created = await request(app.getHttpServer()).post('/admin/notificacoes').set('Authorization',authHeader('admin')).send(campaign).expect(201);
-    await request(app.getHttpServer()).get('/internal/jobs/tick').set('Authorization',`Bearer ${jobSecret}`).expect(200);
+    await request(app.getHttpServer()).post('/internal/jobs/tick').set('Authorization',`Bearer ${jobSecret}`).expect(200);
     await request(app.getHttpServer()).get('/internal/jobs/tick').set('Authorization',`Bearer ${jobSecret}`).expect(200);
     const fan = await request(app.getHttpServer()).get('/me/notificacoes').set('Authorization',authHeader('fan-1')).expect(200);
     expect(fan.body.items).toHaveLength(3); expect(fan.body.unread).toBe(3);

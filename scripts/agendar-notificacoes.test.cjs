@@ -1,0 +1,49 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { run } = require('./agendar-notificacoes.cjs');
+
+const secret = 'chave-ficticia-para-o-teste-local'.repeat(2);
+const checks = { database: true, auth: true, core: true, activities: true, reminders: true, onesignal: true };
+const summary = { campaigns: 1, deliveries: 2 };
+
+test('a execução manual somente verifica a configuração', async () => {
+  let calls = 0;
+  const message = await run('workflow_dispatch', secret, async (url, init) => {
+    calls++;
+    assert.equal(url, 'https://notifications.bravailha.com.br/internal/jobs/check');
+    assert.equal(init.method, 'GET');
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.headers.Authorization, 'Bearer ' + secret);
+    return Response.json({ checks, ...summary, hasPublications: true, hasReminders: false });
+  });
+  assert.equal(calls, 1);
+  assert.match(message, /Publicações no intervalo: sim/);
+  assert.match(message, /ingressos elegíveis hoje: não/);
+});
+
+test('o agendamento processa exatamente um lote', async () => {
+  const calls = [];
+  const message = await run('schedule', secret, async (url, init) => {
+    calls.push([url, init.method, init.redirect]);
+    return Response.json({ ...summary, failures: [] });
+  });
+  assert.deepEqual(calls, [['https://notifications.bravailha.com.br/internal/jobs/tick', 'POST', 'error']]);
+  assert.match(message, /Tentativas de entrega: 2/);
+});
+
+test('recusa evento desconhecido e segredos inválidos antes de fazer a chamada', async () => {
+  const unexpected = () => assert.fail('rede não esperada');
+  await assert.rejects(run('push', secret, unexpected), /Evento/);
+  await assert.rejects(run('schedule', undefined, unexpected), /NOTIFICATIONS_JOB_SECRET/);
+  await assert.rejects(run('schedule', secret + '\n', unexpected), /NOTIFICATIONS_JOB_SECRET/);
+});
+
+test('detecta falhas parciais e nunca expõe o corpo do erro', async () => {
+  const invalid = data => async () => Response.json(data);
+  await assert.rejects(run('workflow_dispatch', secret, invalid({ checks: { ...checks, auth: false } })), /auth/);
+  await assert.rejects(run('schedule', secret, invalid({ ...summary, failures: ['ingressos'] })), /ingressos/);
+  await assert.rejects(run('schedule', secret, invalid({ failures: [] })), /Contadores/);
+  await assert.rejects(run('schedule', secret, async () => new Response(secret, { status: 401 })),
+    error => error.message.includes('401') && !error.message.includes(secret));
+  await assert.rejects(run('schedule', secret, async () => { throw new Error(secret); }), /Falha de conexão/);
+});

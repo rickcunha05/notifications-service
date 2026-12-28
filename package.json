@@ -19,6 +19,7 @@
     "test:cov": "jest --coverage",
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:e2e": "node scripts/run-e2e.cjs",
+    "test:agendador": "node --test scripts/agendar-notificacoes.test.cjs",
     "prisma:generate": "prisma generate",
     "prisma:deploy": "node scripts/prisma-command.cjs deploy",
     "prisma:status": "node scripts/prisma-command.cjs status",
