@@ -1,9 +1,15 @@
 name: Fila de notificações
+run-name: ${{ github.event_name == 'schedule' && 'Processamento automático' || inputs.processar && 'Envio manual em produção' || 'Diagnóstico sem envio' }}
 
 on:
   schedule:
-    - cron: '2-59/5 * * * *'
+    - cron: '2,7,12,17,22,27,32,37,42,47,52,57 * * * *'
   workflow_dispatch:
+    inputs:
+      processar:
+        description: 'Processar fila agora (envios reais de campanhas e avisos automáticos em produção)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,7 +31,9 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: scripts
-      - name: Verificar integração (manual) ou processar fila (agendada)
+      - name: ${{ (github.event_name == 'schedule' || inputs.processar) && 'Processar fila' || 'Verificar sem enviar' }}
         env:
           NOTIFICATIONS_JOB_SECRET: ${{ secrets.NOTIFICATIONS_JOB_SECRET }}
+          PROCESSAR_FILA: ${{ inputs.processar }}
+          NOTIFICATIONS_SCHEDULE_ENABLED: ${{ vars.NOTIFICATIONS_SCHEDULE_ENABLED }}
         run: node scripts/agendar-notificacoes.cjs

@@ -1,13 +1,15 @@
 const base = 'https://notifications.bravailha.com.br/internal/jobs/';
 const count = value => Number.isSafeInteger(value) && value >= 0;
 
-async function run(event, secret, request = fetch) {
+async function run(event, secret, request = fetch, options = {}) {
   if (!['schedule', 'workflow_dispatch'].includes(event)) throw new Error('Evento de execução inválido.');
   if (!secret || secret.length < 32 || /[\r\n]/.test(secret)) {
     throw new Error('Configure NOTIFICATIONS_JOB_SECRET nos segredos do GitHub Actions.');
   }
-  // A execução manual sempre consulta a saúde da integração, mesmo com a agenda ativa.
-  const check = event === 'workflow_dispatch';
+  const check = event === 'workflow_dispatch' && options.processar !== 'true';
+  if (!check && options.enabled !== 'true') {
+    throw new Error('Fila pausada. Confira NOTIFICATIONS_SCHEDULE_ENABLED antes de enviar.');
+  }
   const response = await request(base + (check ? 'check' : 'tick'), {
     method: check ? 'GET' : 'POST',
     headers: { Authorization: 'Bearer ' + secret, Accept: 'application/json' },
@@ -44,7 +46,7 @@ async function run(event, secret, request = fetch) {
   }
   if (!count(data?.campaigns) || !count(data?.deliveries)) throw new Error('Contadores inválidos.');
   if (check) {
-    return 'Verificação sem envio concluída. Campanhas prontas: ' + data.campaigns +
+    return 'Diagnóstico concluído. Nenhuma mensagem foi enviada nesta execução. Campanhas prontas: ' + data.campaigns +
       '. Entregas prontas: ' + data.deliveries + '. Publicações no intervalo: ' +
       (data.hasPublications ? 'sim' : 'não') + '. Vencimentos ou ingressos elegíveis hoje: ' +
       (data.hasReminders ? 'sim' : 'não') + '.';
@@ -53,7 +55,10 @@ async function run(event, secret, request = fetch) {
 }
 
 if (require.main === module) {
-  run(process.env.GITHUB_EVENT_NAME, process.env.NOTIFICATIONS_JOB_SECRET)
+  run(process.env.GITHUB_EVENT_NAME, process.env.NOTIFICATIONS_JOB_SECRET, fetch, {
+    processar: process.env.PROCESSAR_FILA,
+    enabled: process.env.NOTIFICATIONS_SCHEDULE_ENABLED,
+  })
     .then(summary => console.log(summary))
     .catch(error => { console.error(error.message); process.exitCode = 1; });
 }
