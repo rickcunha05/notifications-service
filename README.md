@@ -39,6 +39,8 @@ O PostgreSQL de notificações deve ser independente do schema da Auth e do sche
 - E-mail e push: por padrão, são opcionais nas preferências de cada usuário; a caixa no app vem habilitada. O push depende da permissão do navegador, de HTTPS ou localhost, suporte do dispositivo e chaves VAPID. O e-mail precisa de SMTP configurado. Na ausência de configuração, as entregas de campanha ficam pendentes para tentativa posterior.
 - E-mail da Auth (verificação e recuperação) usa um segredo interno separado e o mesmo SMTP. É uma chamada imediata, sem fila persistente: se o serviço ou SMTP estiver indisponível, esse e-mail não é entregue automaticamente depois. Os tokens não são registrados no log.
 
+O Fan usa **Perfil → Preferências de notificações**. Marque pelo menos uma categoria de push e toque em **Ativar notificações**. O app solicita a permissão no clique e envia a inscrição e as quatro preferências em `POST /me/notificacoes/dispositivos`. O campo opcional `items` segue o contrato de `POST /me/notificacoes/preferencias`. Se enviado, o servidor salva a assinatura e as preferências em uma transação. Desativar um aparelho mantém as escolhas da conta para os outros dispositivos. No iPhone e iPad, abra o app pelo ícone adicionado à Tela de Início.
+
 Para a instalação local, `VAPID_PUBLIC_KEY` e `VAPID_PRIVATE_KEY` já foram geradas em `.env.local`. Para outros ambientes, gere um par próprio com `npx web-push generate-vapid-keys`, guarde a chave privada apenas no servidor e preencha também `VAPID_SUBJECT` com um contato/URL válido. Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` e `SMTP_FROM` conforme o provedor escolhido. Não há envio real de e-mail enquanto o SMTP não estiver configurado.
 
 ## Publicação e agendador
@@ -58,3 +60,18 @@ npm run test:integration:local
 ```
 
 O teste e2e usa um schema PostgreSQL temporário próprio. Por padrão, ele usa o banco local de `.env.local`; `TEST_DATABASE_URL` pode apontar explicitamente para outro banco de testes. O teste de integração cria schemas temporários nas três APIs e exige os três PostgreSQL locais nas portas 5435, 5434 e 5437. Nenhum teste deve usar um banco produtivo.
+
+## Push pelo OneSignal
+
+Em produção, configure somente na API de notificações e no processo da fila:
+
+- `PUSH_PROVIDER=onesignal`
+- `FAN_APP_URL=https://areasocio.bravailha.com.br`
+- `ONESIGNAL_APP_ID=b43036fb-0612-47fc-b7e6-4c38885aaec6`
+- `ONESIGNAL_API_KEY` com a chave privada do aplicativo, armazenada como segredo.
+
+Aplique `npm run prisma:deploy` no banco de notificações e gere o cliente Prisma. Publique o Fan e a API. O Fan descobre o App ID em `GET /me/notificacoes/canais`. Confira se `/push/onesignal/OneSignalSDKWorker.js` retorna JavaScript via HTTPS no próprio domínio. O PWA mantém o service worker da raiz. O agendador continua sendo necessário para processar a fila.
+
+O usuário escolhe as categorias em Perfil → Preferências de notificações e ativa o dispositivo novamente, inclusive se já usava VAPID. A API confere a inscrição no OneSignal e só persiste os IDs necessários, sem token do navegador. Os POSTs autenticados `/me/notificacoes/onesignal`, `/verificar` e `/remover` (os dois últimos sob a mesma rota) registram, conferem e removem o vínculo. O envio é individual pelo ID da inscrição e usa o ID da entrega para deduplicar tentativas. O status enviada indica aceite pelo provedor.
+
+Use `PUSH_PROVIDER=webpush` e as chaves VAPID em desenvolvimento ou para voltar ao fluxo anterior. Nunca reutilize credenciais de produção em preview. Cada domínio requer seu próprio app no OneSignal. Processe a fila pendente antes de mudar de provedor. Entregas antigas destinadas ao provedor anterior são canceladas na execução. O sino e o e-mail independem da troca.

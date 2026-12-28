@@ -28,7 +28,7 @@ export class UserGuard implements CanActivate {
 export class AdminGuard implements CanActivate {
   canActivate(context: ExecutionContext) {
     const user = context.switchToHttp().getRequest().identity as Identity | undefined;
-    if (!user?.rolesAdmin.some(r => ['admin_master', 'admin', 'presidencia', 'marketing'].includes(r))) throw new ForbiddenException('Acesso administrativo necessário.');
+    if (!user?.rolesAdmin.some(r => ['admin_master', 'admin', 'presidencia', 'diretoria', 'marketing'].includes(r))) throw new ForbiddenException('Acesso administrativo necessário.');
     return true;
   }
 }

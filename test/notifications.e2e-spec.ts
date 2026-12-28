@@ -43,6 +43,7 @@ describe('Notificações — segurança, entrega e agendamentos', () => {
     process.env.NOTIFICATIONS_INTERNAL_SECRET = secret; process.env.NOTIFICATIONS_JOB_SECRET = jobSecret;
     process.env.NOTIFICATIONS_AUTH_EMAIL_SECRET = 'auth-mail-secret-cccccccccccccccccccccccc';
     process.env.SMTP_HOST = 'smtp.example.test'; process.env.SMTP_FROM = 'brava@example.test'; process.env.FAN_APP_URL = 'https://fan.example.test';
+    process.env.PUSH_PROVIDER = 'webpush';
     process.env.VAPID_PUBLIC_KEY = 'public-test-key'; process.env.VAPID_PRIVATE_KEY = 'private-test-key'; process.env.VAPID_SUBJECT = 'mailto:teste@example.test';
     const { BravaNotificationsModule } = await import('../src/brava/app.module');
     const module = await Test.createTestingModule({ imports:[BravaNotificationsModule] }).compile();
@@ -51,6 +52,31 @@ describe('Notificações — segurança, entrega e agendamentos', () => {
   });
   afterAll(async () => { await app?.close(); auth?.closeAllConnections(); brava?.closeAllConnections(); await Promise.all([new Promise<void>(r=>auth.close(()=>r())),new Promise<void>(r=>brava.close(()=>r()))]); });
   const campaign = { title:'Campanha teste',message:'Mensagem da torcida',category:'campanha',icon:'caravana',destination:'eventos',audience:{type:'socios'},channels:{app:true,email:true,push:true},scheduledAt:null,publicar:true };
+  it('ativa somente os grupos escolhidos e salva as preferências com o dispositivo', async () => {
+    const auth = authHeader('fan-2');
+    const root = '/me/notificacoes';
+    const endpoint = 'https://web.push.apple.com/teste-brava';
+    const keys = { p256dh: 'a'.repeat(87), auth: 'a'.repeat(22) };
+    const items = ['atividades','ingressos','associacao','campanhas'].map(category => ({
+      category, app: true, email: false, push: category === 'atividades',
+    }));
+    const post = (path: string, data: object) =>
+      request(app.getHttpServer()).post(root+path).set('Authorization',auth).send(data);
+    const subscribe = (list: typeof items) => post('/dispositivos', { endpoint, keys, items: list });
+    await subscribe(items.map(i => ({ ...i, push:false }))).expect(400);
+    await subscribe([...items.slice(0,3),items[0]]).expect(400);
+    expect((await post('/dispositivos/verificar', {endpoint})).body.subscribed).toBe(false);
+    await subscribe(items).expect(200);
+    await subscribe(items).expect(200);
+    await request(app.getHttpServer()).post(root+'/dispositivos').set('Authorization',authHeader('fan-1'))
+      .send({endpoint,keys,items}).expect(409);
+    expect((await post('/dispositivos/verificar', {endpoint})).body.subscribed).toBe(true);
+    const saved = await request(app.getHttpServer()).get(root+'/preferencias').set('Authorization',auth).expect(200);
+    expect(saved.body).toEqual({items});
+    await post('/dispositivos/remover', {endpoint}).expect(200);
+    expect((await post('/dispositivos/verificar', {endpoint})).body.subscribed).toBe(false);
+    await post('/preferencias', {items: items.map(i=>({...i,push:false}))}).expect(200);
+  });
   it('restringe acesso, respeita preferências, envia aos sócios e mantém leitura individual', async () => {
     await request(app.getHttpServer()).get('/me/notificacoes').expect(401);
     await request(app.getHttpServer()).post('/admin/notificacoes').set('Authorization',authHeader('fan-1')).send(campaign).expect(403);
@@ -105,5 +131,42 @@ describe('Notificações — segurança, entrega e agendamentos', () => {
     expect(await db.inboxNotification.count({ where:{ autoKey:{ startsWith:'vencimento:assoc-5:' } } })).toBe(1);
     const rows = await db.inboxNotification.findMany({ where:{ autoKey:{ in:[`vencimento:assoc-10:${dateAfter(10)}:10`, `vencimento:assoc-5:${dateAfter(5)}:5`] } }, select:{ title:true } });
     expect(rows.map(row => row.title)).toEqual(expect.arrayContaining(['Seu plano vence em 10 dias', 'Seu plano vence em 5 dias']));
+  });
+
+  it('vincula a inscrição à conta e envia apenas ao aparelho escolhido', async () => {
+    const previous = process.env;
+    const appId = '382827da-07cd-4251-b0f0-73481edb48d9';
+    process.env = { ...previous, PUSH_PROVIDER: 'onesignal', ONESIGNAL_APP_ID: appId,
+      ONESIGNAL_API_KEY: 'fixture', FAN_APP_URL: 'https://dev-areasocio.bravailha.com.br' };
+    const device = { subscriptionId: '546c7fc4-f2b6-465a-84a7-eaf1ed9f738d' };
+    const payload = { ...device, token: 'fixture-push-token', oneSignalId: '722df068-c9a0-40fd-a2c7-14a6a18273ef',
+      items: ['atividades','ingressos','associacao','campanhas'].map(category => ({ category, app:true, email:false, push:category === 'campanhas' })) };
+    const original = global.fetch;
+    const sent: string[][] = [];
+    const spy = jest.spyOn(global,'fetch').mockImplementation(async (url, init) => {
+      if (!String(url).startsWith('https://api.onesignal.com/')) return original(String(url), init);
+      if (init?.method === 'GET') return Response.json({ subscriptions: [
+        { id: device.subscriptionId, type:'ChromePush', enabled:true, token:payload.token, app_id:appId },
+      ] });
+      sent.push(JSON.parse(String(init?.body)).include_subscription_ids);
+      return Response.json({ id: 'aceita' });
+    });
+    try {
+      const post = (suffix: string, body: object, id = 'fan-1') => request(app.getHttpServer())
+        .post('/me/notificacoes/onesignal' + suffix).set('Authorization',authHeader(id)).send(body);
+      await post('',payload).expect(200);
+      await post('',payload).expect(200);
+      await post('',payload,'fan-2').expect(409);
+      await post('/remover',device,'fan-2').expect(200);
+      expect((await post('/verificar',device)).body.subscribed).toBe(true);
+      await request(app.getHttpServer()).post('/admin/notificacoes').set('Authorization',authHeader('admin'))
+        .send({ ...campaign, channels:{ push:true, app:false, email:false } }).expect(201);
+      const worker = app.get(WorkerService);
+      await worker.processCampaign();
+      for (let i=0; i<30 && await worker.processDelivery(); i++) { /* esvazia a fila isolada */ }
+      expect(sent).toEqual([[device.subscriptionId]]);
+      await post('/remover',device).expect(200);
+      expect((await post('/verificar',device)).body.subscribed).toBe(false);
+    } finally { spy.mockRestore(); process.env = previous; }
   });
 });

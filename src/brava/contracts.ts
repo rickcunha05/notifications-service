@@ -17,6 +17,21 @@ export const campaignSchema = z.object({
   scheduledAt: z.string().datetime({ offset: true }).nullable().optional(),
 }).strict();
 export type CampaignInput = z.infer<typeof campaignSchema>;
-export const preferenceSchema = z.object({ items: z.array(z.object({ category: z.enum(groups), app: z.boolean(), push: z.boolean(), email: z.boolean() }).strict()).length(groups.length) }).strict().refine(v => new Set(v.items.map(i => i.category)).size === groups.length, 'Categorias duplicadas.');
-export const subscriptionSchema = z.object({ endpoint: z.string().url().max(2048), keys: z.object({ p256dh: z.string().min(80).max(128), auth: z.string().min(16).max(64) }).strict() }).strict();
+const items = z.array(z.object({
+  category: z.enum(groups), app: z.boolean(), push: z.boolean(), email: z.boolean(),
+}).strict()).length(groups.length).refine(
+  list => new Set(list.map(i => i.category)).size === groups.length, 'Categorias duplicadas.',
+);
+export const preferenceSchema = z.object({ items }).strict();
+export const subscriptionSchema = z.object({
+  endpoint: z.string().url().max(2048),
+  keys: z.object({ p256dh: z.string().regex(/^[\w-]{87}$/), auth: z.string().regex(/^[\w-]{22}$/) }).strict(),
+  items: items.refine(list => list.some(item => item.push), 'Escolha uma categoria de push.').optional(),
+}).strict();
+export const oneSignalDevice = z.object({ subscriptionId: z.string().uuid() }).strict();
+export const oneSignalRegistration = oneSignalDevice.extend({
+  oneSignalId: z.string().uuid(),
+  token: z.string().min(16).max(4096),
+  items: items.refine(list => list.some(item => item.push), 'Escolha uma categoria de push.'),
+}).strict();
 export function routeFor(destination: string) { return ({ ingressos: '/app/ingressos', eventos: '/app/eventos', caravanas: '/app/caravanas', pagamentos: '/app/pagamentos', parceiros: '/app/parceiros' } as Record<string, string>)[destination] ?? '/app'; }

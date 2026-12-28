@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import * as nodemailer from 'nodemailer';
 import * as webpush from 'web-push';
+import { pushConfig, sendOneSignal } from './onesignal';
 import { Db } from './db';
 import { audienceSchema, categoryGroup, channelsSchema, routeFor } from './contracts';
 
@@ -33,14 +34,20 @@ export class WorkerService {
     const email = data.channels.email && (preference?.email ?? false);
     const push = data.channels.push && (preference?.push ?? false);
     if (!visible && !email && !push) return;
-    const subscriptions = push ? await this.db.pushSubscription.findMany({ where: { userId: data.recipientId }, select: { id: true } }) : [];
+    const config = pushConfig();
+    const subscriptions = !push ? [] : config?.provider === 'onesignal'
+      ? await this.db.oneSignalSubscription.findMany({
+          where: { userId: data.recipientId, appId: config.appId }, select: { id: true },
+        })
+      : (process.env.PUSH_PROVIDER || 'webpush') !== 'webpush' ? []
+      : await this.db.pushSubscription.findMany({ where: { userId: data.recipientId }, select: { id: true } });
     await this.db.$transaction(async tx => {
       const create = { recipientId: data.recipientId, title: data.title, message: data.message, category: data.category, icon: data.icon ?? 'brava', destination: data.destination, visible, campaignId: data.campaignId, autoKey: data.autoKey, context: data.context as Prisma.InputJsonValue | undefined };
       let row;
       if (data.autoKey) row = await tx.inboxNotification.upsert({ where: { autoKey: data.autoKey }, create, update: {} });
       else if (data.campaignId) row = await tx.inboxNotification.upsert({ where: { campaignId_recipientId: { campaignId: data.campaignId, recipientId: data.recipientId } }, create, update: {} });
       else throw new Error('Chave de idempotência obrigatória.');
-      const deliveries = [...(email ? [{ notificationId: row.id, channel: 'email', targetId: '' }] : []), ...subscriptions.map(sub => ({ notificationId: row.id, channel: 'push', targetId: sub.id }))];
+      const deliveries = [...(email ? [{ notificationId: row.id, channel: 'email', targetId: '' }] : []), ...subscriptions.map(sub => ({ notificationId: row.id, channel: 'push', targetId: config?.provider === 'onesignal' ? 'os:' + sub.id : sub.id }))];
       if (deliveries.length) await tx.delivery.createMany({ data: deliveries, skipDuplicates: true });
     });
   }
@@ -147,7 +154,8 @@ export class WorkerService {
       if (!user || notification.canceledAt || !group || !pref?.[row.channel as 'push' | 'email'] || !(await this.isStillRelevant(notification.context, notification.recipientId))) {
         await this.db.delivery.updateMany({ where: { id: row.id, leaseId }, data: { status: 'cancelada', leaseId: null, leaseUntil: null } }); return true;
       }
-      if ((row.channel === 'email' && (!process.env.SMTP_HOST || !process.env.SMTP_FROM || !process.env.FAN_APP_URL)) || (row.channel === 'push' && (!process.env.VAPID_PUBLIC_KEY || !process.env.VAPID_PRIVATE_KEY || !process.env.VAPID_SUBJECT))) {
+      const config = pushConfig();
+      if ((row.channel === 'email' && (!process.env.SMTP_HOST || !process.env.SMTP_FROM || !process.env.FAN_APP_URL)) || (row.channel === 'push' && !config)) {
         await this.db.delivery.updateMany({ where: { id: row.id, leaseId }, data: { status: 'pendente', attempts: row.attempts, nextAttemptAt: new Date(Date.now() + 900000), lastError: 'Canal não configurado.', leaseId: null, leaseUntil: null } }); return true;
       }
       if (row.channel === 'email') {
@@ -157,6 +165,17 @@ export class WorkerService {
         const transport = nodemailer.createTransport({ host: process.env.SMTP_HOST, port, secure: port === 465, requireTLS: port !== 465, ...(process.env.SMTP_USER ? { auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASSWORD } } : {}), connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 15000 });
         const appUrl = (process.env.FAN_APP_URL || '').replace(/\/$/, '');
         await transport.sendMail({ from: process.env.SMTP_FROM, to: user.email, subject: notification.title, text: `${notification.message}\n\n${appUrl}${routeFor(notification.destination)}` });
+      } else if (row.channel === 'push' && config?.provider === 'onesignal') {
+        const sub = row.targetId.startsWith('os:') && await this.db.oneSignalSubscription.findFirst({
+          where: { id: row.targetId.slice(3), userId: user.id, appId: config.appId },
+        });
+        if (!sub || !await sendOneSignal(config, sub.subscriptionId, row.id, notification)) {
+          if (sub) await this.db.oneSignalSubscription.deleteMany({ where: { id: sub.id, userId: user.id } });
+          await this.db.delivery.updateMany({ where: { id: row.id, leaseId }, data: {
+            status: 'cancelada', lastError: 'Dispositivo indisponível.', leaseId: null, leaseUntil: null,
+          } });
+          return true;
+        }
       } else if (row.channel === 'push') {
         const sub = await this.db.pushSubscription.findUnique({ where: { id: row.targetId } });
         if (!sub || sub.userId !== user.id) { await this.db.delivery.updateMany({ where: { id: row.id, leaseId }, data: { status: 'cancelada', leaseId: null, leaseUntil: null } }); return true; }

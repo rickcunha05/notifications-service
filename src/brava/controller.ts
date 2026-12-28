@@ -8,7 +8,7 @@ import { NotificationService } from './notification.service';
 import { Db } from './db';
 import { WorkerService } from './worker.service';
 import { AdminGuard, AuthMailGuard, JobGuard, UserGuard } from './security';
-import { campaignSchema, preferenceSchema, subscriptionSchema } from './contracts';
+import { campaignSchema, preferenceSchema, subscriptionSchema, oneSignalDevice, oneSignalRegistration } from './contracts';
 
 function parse<T>(schema: z.ZodType<T>, input: unknown): T { const result = schema.safeParse(input); if (!result.success) throw new BadRequestException(result.error.issues.map(i => i.message)); return result.data; }
 const pageSchema = z.coerce.number().int().min(1).max(100000).default(1);
@@ -29,6 +29,18 @@ export class NotificationsController {
   savePreferences(@Req() req: any, @Body() body: unknown) { return this.service.savePreferences(req.identity.id, parse(preferenceSchema, body).items); }
   @Get('me/notificacoes/canais')
   channels() { return this.service.providerStatus(); }
+  @Post('me/notificacoes/onesignal') @HttpCode(200)
+  activate(@Req() req: any, @Body() body: unknown) {
+    return this.service.registerOneSignal(req.identity.id, parse(oneSignalRegistration, body));
+  }
+  @Post('me/notificacoes/onesignal/verificar') @HttpCode(200)
+  check(@Req() req: any, @Body() body: unknown) {
+    return this.service.checkOneSignal(req.identity.id, parse(oneSignalDevice, body).subscriptionId);
+  }
+  @Post('me/notificacoes/onesignal/remover') @HttpCode(200)
+  remove(@Req() req: any, @Body() body: unknown) {
+    return this.service.removeOneSignal(req.identity.id, parse(oneSignalDevice, body).subscriptionId);
+  }
   @Post('me/notificacoes/dispositivos') @HttpCode(200)
   subscribe(@Req() req: any, @Body() body: unknown) { return this.service.subscribe(req.identity.id, parse(subscriptionSchema, body)); }
   @Post('me/notificacoes/dispositivos/verificar') @HttpCode(200)

@@ -1,7 +1,9 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { Db } from './db';
-import { categories, groups, type CampaignInput } from './contracts';
+import type { z } from 'zod';
+import { categories, groups, type CampaignInput, type subscriptionSchema, type oneSignalRegistration } from './contracts';
+import { pushConfig, verifyDevice } from './onesignal';
 
 @Injectable()
 export class NotificationService {
@@ -20,22 +22,70 @@ export class NotificationService {
     return { ok: true };
   }
   async preferences(userId: string) {
-    const saved = await this.db.preference.findMany({ where: { userId } });
+    const saved = await this.db.preference.findMany({
+      where: { userId }, select: { category: true, app: true, push: true, email: true },
+    });
     return { items: groups.map(category => saved.find(p => p.category === category) ?? { category, app: true, push: false, email: false }) };
   }
-  async savePreferences(userId: string, items: { category: string; app: boolean; push: boolean; email: boolean }[]) {
-    await this.db.$transaction(items.map(item => this.db.preference.upsert({ where: { userId_category: { userId, category: item.category } }, create: { userId, ...item }, update: { app: item.app, push: item.push, email: item.email } })));
+  private preferenceWrites(userId: string, items: NonNullable<z.infer<typeof subscriptionSchema>['items']>, tx: Prisma.TransactionClient = this.db) {
+    return items.map(item => tx.preference.upsert({
+      where: { userId_category: { userId, category: item.category } },
+      create: { userId, ...item },
+      update: { app: item.app, push: item.push, email: item.email },
+    }));
+  }
+  async savePreferences(userId: string, items: NonNullable<z.infer<typeof subscriptionSchema>['items']>) {
+    await this.db.$transaction(this.preferenceWrites(userId, items));
     return this.preferences(userId);
   }
+  async registerOneSignal(userId: string, input: z.infer<typeof oneSignalRegistration>) {
+    const config = pushConfig();
+    if (config?.provider !== 'onesignal') throw new ServiceUnavailableException('OneSignal indisponível.');
+    await verifyDevice(config, input);
+    const where = { appId: config.appId, subscriptionId: input.subscriptionId, userId };
+    await this.db.$transaction(async tx => {
+      await tx.oneSignalSubscription.createMany({ data: [where], skipDuplicates: true });
+      if (!await tx.oneSignalSubscription.findFirst({ where, select: { id: true } })) {
+        throw new ConflictException('Dispositivo vinculado a outra conta.');
+      }
+      await Promise.all(this.preferenceWrites(userId, input.items, tx));
+    });
+    return { ok: true };
+  }
+
+  async checkOneSignal(userId: string, subscriptionId: string) {
+    const config = pushConfig();
+    const found = config?.provider === 'onesignal' && await this.db.oneSignalSubscription.findFirst({
+      where: { userId, subscriptionId, appId: config.appId }, select: { id: true },
+    });
+    return { subscribed: Boolean(found) };
+  }
+
+  async removeOneSignal(userId: string, subscriptionId: string) {
+    await this.db.oneSignalSubscription.deleteMany({ where: { userId, subscriptionId } });
+    return { ok: true };
+  }
+
   private validateEndpoint(value: string) {
     const url = new URL(value);
     const hosts = (process.env.PUSH_ALLOWED_HOSTS || 'fcm.googleapis.com,updates.push.services.mozilla.com,push.apple.com,notify.windows.com').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
     if (url.protocol !== 'https:' || url.username || url.password || url.port || !hosts.some(host => url.hostname === host || url.hostname.endsWith(`.${host}`))) throw new BadRequestException('Serviço de push não permitido.');
     return url.toString();
   }
-  async subscribe(userId: string, data: { endpoint: string; keys: { p256dh: string; auth: string } }) {
+  async subscribe(userId: string, data: z.infer<typeof subscriptionSchema>) {
     const endpoint = this.validateEndpoint(data.endpoint);
-    await this.db.pushSubscription.upsert({ where: { endpoint }, create: { userId, endpoint, ...data.keys }, update: { userId, ...data.keys } });
+    if (pushConfig()?.provider !== 'webpush') throw new ServiceUnavailableException('Push indisponível neste ambiente.');
+    await this.db.$transaction(async tx => {
+      // O navegador deve gerar outra assinatura ao trocar de conta.
+      await tx.pushSubscription.createMany({
+        data: [{ userId, endpoint, ...data.keys }], skipDuplicates: true,
+      });
+      const result = await tx.pushSubscription.updateMany({
+        where: { endpoint, userId }, data: data.keys,
+      });
+      if (!result.count) throw new ConflictException('Gere uma nova inscrição neste dispositivo.');
+      if (data.items) await Promise.all(this.preferenceWrites(userId, data.items, tx));
+    });
     return { ok: true };
   }
   async ownsSubscription(userId: string, endpoint: string) {
@@ -43,7 +93,7 @@ export class NotificationService {
     return { subscribed: Boolean(await this.db.pushSubscription.findFirst({ where: { userId, endpoint: normalized }, select: { id: true } })) };
   }
   async unsubscribe(userId: string, endpoint: string) {
-    await this.db.pushSubscription.deleteMany({ where: { userId, endpoint } });
+    await this.db.pushSubscription.deleteMany({ where: { userId, endpoint: this.validateEndpoint(endpoint) } });
     return { ok: true };
   }
   async campaigns(page: number) {
@@ -82,6 +132,12 @@ export class NotificationService {
     return { ok: true };
   }
   providerStatus() {
-    return { app: true, email: Boolean(process.env.SMTP_HOST && process.env.SMTP_FROM), push: Boolean(process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY && process.env.VAPID_SUBJECT), vapidPublicKey: process.env.VAPID_PUBLIC_KEY || null, categories };
+    const config = pushConfig();
+    return {
+      app: true, email: Boolean(process.env.SMTP_HOST && process.env.SMTP_FROM),
+      push: Boolean(config), pushProvider: config?.provider ?? null,
+      oneSignalAppId: config?.provider === 'onesignal' ? config.appId : null,
+      vapidPublicKey: config?.provider === 'webpush' ? config.key : null, categories,
+    };
   }
 }

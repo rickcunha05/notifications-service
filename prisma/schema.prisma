@@ -85,6 +85,17 @@ model PushSubscription {
   @@index([userId])
 }
 
+// As inscrições VAPID existentes continuam válidas durante a migração.
+model OneSignalSubscription {
+  id             String   @id @default(uuid())
+  userId         String
+  appId          String
+  subscriptionId String
+  createdAt      DateTime @default(now())
+  @@unique([appId, subscriptionId])
+  @@index([userId, appId])
+}
+
 model Delivery {
   id             String            @id @default(uuid())
   notificationId String
