@@ -22,7 +22,18 @@ async function run(event, secret, request = fetch) {
   const data = await response.json().catch(() => null);
   if (check) {
     const failed = ['database', 'auth', 'core', 'activities', 'reminders', 'onesignal'].filter(k => data?.checks?.[k] !== true);
-    if (failed.length) throw new Error('Verifique as integrações: ' + failed.join(', ') + '.');
+    if (failed.length) {
+      // O log do Actions é público. Nunca inclua o corpo da resposta nem mensagens do Prisma.
+      const sources = ['JobState', 'Campaign', 'Delivery', 'OneSignalSubscription'];
+      const issues = Array.isArray(data?.databaseIssues) ? data.databaseIssues.filter(issue =>
+        sources.includes(issue?.source) && typeof issue.code === 'string' &&
+        /^(P\d{4}|missing_marker|invalid_marker|unknown)$/.test(issue.code)) : [];
+      if (issues.some(issue => issue.source === 'JobState') && failed.includes('activities')) {
+        failed[failed.indexOf('activities')] = 'activities (aguarda marcador)';
+      }
+      const details = issues.map(issue => issue.source + ' (' + issue.code + ')').join(', ');
+      throw new Error('Verifique as integrações: ' + failed.join(', ') + '.' + (details ? ' Banco: ' + details + '.' : ''));
+    }
     if (typeof data?.hasPublications !== 'boolean' || typeof data?.hasReminders !== 'boolean') {
       throw new Error('Diagnóstico incompleto.');
     }

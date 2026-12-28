@@ -194,6 +194,37 @@ export class WorkerService {
       return true;
     }
   }
+  private async checkDatabase(now: Date) {
+    // Leituras sequenciais evitam abrir várias conexões no primeiro acesso à função.
+    const issues: { source: string; code: string }[] = [];
+    async function read<T>(source: string, query: () => Promise<T>) {
+      try { return await query(); }
+      catch (error) {
+        const code = error instanceof Prisma.PrismaClientKnownRequestError ? error.code
+          : error instanceof Prisma.PrismaClientInitializationError ? error.errorCode : undefined;
+        issues.push({ source, code: code && /^P\d{4}$/.test(code) ? code : 'unknown' });
+        return undefined;
+      }
+    }
+    const state = await read('JobState', () => this.db.jobState.findUnique({
+      where: { key: 'atividades:watermark' }, select: { value: true },
+    }));
+    const since = state ? Date.parse(state.value) : NaN;
+    if (state !== undefined && !Number.isFinite(since)) {
+      issues.push({ source: 'JobState', code: state ? 'invalid_marker' : 'missing_marker' });
+    }
+    const campaigns = await read('Campaign', () => this.db.campaign.count({ where: { OR: [
+      { status: 'agendada', scheduledAt: { lte: now } },
+      { status: 'processando', leaseUntil: { lt: now } },
+    ] } }));
+    const deliveries = await read('Delivery', () => this.db.delivery.count({ where: { OR: [
+      { status: 'pendente', nextAttemptAt: { lte: now } },
+      { status: 'processando', leaseUntil: { lt: now } },
+    ] } }));
+    await read('OneSignalSubscription', () => this.db.oneSignalSubscription.findFirst({ select: { id: true } }));
+    return { issues, since, campaigns, deliveries };
+  }
+
   // Não chama tick, não avança o marcador de atividades e não cria registros.
   async check() {
     const now = new Date();
@@ -204,26 +235,14 @@ export class WorkerService {
       this.brava<{ items: Membership[] }>('/internal/notificacoes/associacoes', { ids: [] })
         .then(result => Array.isArray(result?.items)).catch(() => false),
       checkOneSignalAccess().catch(() => false),
-      Promise.all([
-        this.db.jobState.findUnique({ where: { key: 'atividades:watermark' } }),
-        this.db.campaign.count({ where: { OR: [
-          { status: 'agendada', scheduledAt: { lte: now } },
-          { status: 'processando', leaseUntil: { lt: now } },
-        ] } }),
-        this.db.delivery.count({ where: { OR: [
-          { status: 'pendente', nextAttemptAt: { lte: now } },
-          { status: 'processando', leaseUntil: { lt: now } },
-        ] } }),
-        this.db.oneSignalSubscription.findFirst({ select: { id: true } }),
-      ]).catch(() => null),
+      this.checkDatabase(now),
       Promise.all(['vencimentos', 'ingressos'].map(async source => {
         const data = await this.brava<Page<unknown>>('/internal/notificacoes/' + source + '?date=' + date);
         if (!Array.isArray(data?.items)) throw new Error('Lembretes indisponíveis.');
         return data.items.length > 0;
       })).catch(() => null),
     ]);
-    const watermark = database?.[0]?.value;
-    const since = watermark ? Date.parse(watermark) : NaN;
+    const { since, issues, campaigns, deliveries } = database;
     const activities = core && Number.isFinite(since)
       ? await Promise.all(['evento', 'caravana'].map(async type => {
           const query = new URLSearchParams({
@@ -235,9 +254,10 @@ export class WorkerService {
         })).catch(() => null)
       : null;
     return {
-      checks: { auth, core, onesignal, database: Boolean(database), activities: Boolean(activities), reminders: Boolean(reminders) },
-      campaigns: database?.[1] ?? null,
-      deliveries: database?.[2] ?? null,
+      checks: { auth, core, onesignal, database: !issues.length, activities: Boolean(activities), reminders: Boolean(reminders) },
+      ...(issues.length && { databaseIssues: issues }),
+      campaigns: campaigns ?? null,
+      deliveries: deliveries ?? null,
       hasPublications: activities?.some(Boolean) ?? null,
       hasReminders: reminders?.some(Boolean) ?? null,
     };

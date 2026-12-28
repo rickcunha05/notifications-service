@@ -88,6 +88,27 @@ describe('Notificações — segurança, entrega e agendamentos', () => {
       expect(mockSendPush).not.toHaveBeenCalled();
     } finally { spy.mockRestore(); process.env = previous; }
   });
+  it('isola uma tabela ausente sem perder o marcador de atividades nem revelar o erro bruto', async () => {
+    const check = () => request(app.getHttpServer()).get('/internal/jobs/check')
+      .set('Authorization', 'Bearer ' + jobSecret).expect(200);
+    // Somente no schema efêmero criado pelo teste.
+    await db.$executeRaw`ALTER TABLE "OneSignalSubscription" RENAME TO "SubscriptionBackup"`;
+    try {
+      const { body } = await check();
+      expect(body.databaseIssues).toEqual([{ source: 'OneSignalSubscription', code: 'P2021' }]);
+      expect(body.checks).toMatchObject({ database:false, activities:true });
+      expect(body).toMatchObject({ campaigns:0, deliveries:0, hasPublications:false });
+    } finally {
+      await db.$executeRaw`ALTER TABLE "SubscriptionBackup" RENAME TO "OneSignalSubscription"`;
+    }
+    const marker = jest.spyOn(db.jobState, 'findUnique').mockResolvedValueOnce(null);
+    try {
+      const { body } = await check();
+      expect(body.databaseIssues).toEqual([{ source: 'JobState', code: 'missing_marker' }]);
+      expect(body.checks).toMatchObject({ database:false, activities:false });
+      expect(body.hasPublications).toBeNull();
+    } finally { marker.mockRestore(); }
+  });
   it('ativa somente os grupos escolhidos e salva as preferências com o dispositivo', async () => {
     const auth = authHeader('fan-2');
     const root = '/me/notificacoes';

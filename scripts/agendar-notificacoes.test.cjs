@@ -38,6 +38,20 @@ test('recusa evento desconhecido e segredos inválidos antes de fazer a chamada'
   await assert.rejects(run('schedule', secret + '\n', unexpected), /NOTIFICATIONS_JOB_SECRET/);
 });
 
+test('identifica a leitura com falha e omite informações fora da lista permitida', async () => {
+  const request = async () => Response.json({
+    checks: { ...checks, database: false, activities: false },
+    databaseIssues: [
+      { source: 'JobState', code: 'missing_marker' },
+      { source: 'OneSignalSubscription', code: 'P2021', message: secret },
+      { source: 'Campaign', code: secret }, { source: secret, code: 'P1001' },
+    ],
+  });
+  await assert.rejects(run('workflow_dispatch', secret, request), error =>
+    error.message.includes('aguarda marcador') && error.message.includes('OneSignalSubscription (P2021)') &&
+    !error.message.includes(secret));
+});
+
 test('detecta falhas parciais e nunca expõe o corpo do erro', async () => {
   const invalid = data => async () => Response.json(data);
   await assert.rejects(run('workflow_dispatch', secret, invalid({ checks: { ...checks, auth: false } })), /auth/);
