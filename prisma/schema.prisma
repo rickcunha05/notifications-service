@@ -25,6 +25,7 @@ model Campaign {
   category    String
   icon        String    @default("brava")
   destination String
+  targetId    String? @db.Uuid
   audience    Json
   channels    Json
   status      String    @default("rascunho")
@@ -53,6 +54,7 @@ model InboxNotification {
   category    String
   icon        String    @default("brava")
   destination String
+  targetId    String? @db.Uuid
   visible     Boolean   @default(true)
   readAt      DateTime?
   canceledAt  DateTime?
@@ -62,6 +64,17 @@ model InboxNotification {
   @@unique([campaignId, recipientId])
   @@index([recipientId, createdAt, id])
   @@index([recipientId, readAt, canceledAt])
+}
+
+model MarketingPreferenceLog {
+  id        Int      @id @default(autoincrement())
+  userId    String
+  app       Boolean
+  push      Boolean
+  email     Boolean
+  version   String
+  createdAt DateTime @default(now())
+  @@index([userId, createdAt])
 }
 
 model Preference {

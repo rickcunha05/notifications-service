@@ -1,24 +1,28 @@
-import { NotificationNotFound } from './errors/notification-not-found';
-import { Injectable } from '@nestjs/common';
-import { NotificationsRepository } from '../repositories/notifications-repository';
+import { NotificationNotFound } from "./errors/notification-not-found";
+import { Injectable } from "@nestjs/common";
+import { NotificationsRepository } from "../repositories/notifications-repository";
 
 interface CountRecipientNotificationsRequest {
-    recipientId: string;
+  recipientId: string;
 }
 
 interface CountRecipientNotificationsResponse {
-    count: number;
+  count: number;
 }
 
 @Injectable()
 export class CountRecipientNotification {
-    constructor(private notificationsRepository: NotificationsRepository) { }
+  constructor(private notificationsRepository: NotificationsRepository) {}
 
-    async execute(request: CountRecipientNotificationsRequest): Promise<CountRecipientNotificationsResponse> {
-        const { recipientId } = request;
+  async execute(
+    request: CountRecipientNotificationsRequest,
+  ): Promise<CountRecipientNotificationsResponse> {
+    const { recipientId } = request;
 
-        const count = await this.notificationsRepository.countManyByRecipientId(recipientId)
+    const count = await this.notificationsRepository.countManyByRecipientId(
+      recipientId,
+    );
 
-        return { count, }
-    }
+    return { count };
+  }
 }

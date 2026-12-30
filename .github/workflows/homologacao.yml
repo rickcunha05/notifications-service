@@ -1,0 +1,47 @@
+name: Homologação
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homologacao-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  testes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TZ: America/Sao_Paulo
+      DATABASE_URL: postgresql://postgres:ci@127.0.0.1:5432/brava_test
+      TEST_DATABASE_URL: postgresql://postgres:ci@127.0.0.1:5432/brava_test
+    services:
+      postgres:
+        image: postgres:16-bookworm
+        env:
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: brava_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d brava_test"
+          --health-interval 3s --health-timeout 3s --health-retries 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Build e testes com migrations isoladas
+        run: npm run test:ci
+      - name: Resumo
+        if: always()
+        run: echo "Homologação de notifications-service — ${{ job.status }}. Consulte os passos para ver os resultados." >> "$GITHUB_STEP_SUMMARY"

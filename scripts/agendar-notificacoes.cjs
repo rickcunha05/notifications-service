@@ -23,7 +23,7 @@ async function run(event, secret, request = fetch, options = {}) {
   }
   const data = await response.json().catch(() => null);
   if (check) {
-    const failed = ['database', 'auth', 'core', 'activities', 'reminders', 'onesignal'].filter(k => data?.checks?.[k] !== true);
+    const failed = ['database', 'auth', 'core', 'activities', 'reminders', 'bolao', 'onesignal'].filter(k => data?.checks?.[k] !== true);
     if (failed.length) {
       // O log do Actions é público. Nunca inclua o corpo da resposta nem mensagens do Prisma.
       const sources = ['JobState', 'Campaign', 'Delivery', 'OneSignalSubscription'];
@@ -40,7 +40,7 @@ async function run(event, secret, request = fetch, options = {}) {
       throw new Error('Diagnóstico incompleto.');
     }
   } else if (!Array.isArray(data?.failures) || data.failures.length) {
-    const known = ['atividades', 'vencimentos', 'ingressos', 'campanhas', 'entregas'];
+    const known = ['atividades', 'vencimentos', 'ingressos', 'ingressos-jogos', 'bolao', 'resultados-bolao', 'campanhas', 'entregas'];
     const failed = known.filter(k => Array.isArray(data?.failures) && data.failures.includes(k));
     throw new Error('Falha no processamento: ' + (failed.join(', ') || 'resposta inesperada') + '.');
   }

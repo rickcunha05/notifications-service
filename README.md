@@ -35,7 +35,19 @@ O PostgreSQL de notificações deve ser independente do schema da Auth e do sche
 
 - Caixa de entrada: cada usuário autenticado acessa e marca apenas suas próprias notificações. A categoria pode ser configurada no perfil.
 - Campanhas: o admin cria rascunho, escolhe um dos ícones disponíveis (o escudo da Brava é o padrão), agenda, segmenta por associação/plano/setor e acompanha o processamento. O público é consultado no momento do disparo. `Público processado` não significa que todos os canais foram entregues; acompanhe as contagens por canal. O cancelamento interrompe envios futuros; uma mensagem já entregue não pode ser recolhida.
-- Avisos automáticos: nova publicação de evento ou caravana; vencimento individual em 10 dias, 5 dias e no dia; ingresso disponível no dia da atividade, em horário de Brasília. Uma referência é gravada para evitar criação repetida do mesmo aviso. O processamento deve estar ativo no dia correspondente.
+- Os avisos automáticos cobrem a publicação de eventos e caravanas, o bolão, o vencimento individual em 10 dias, 5 dias e no dia, além da liberação do ingresso no dia da atividade. O calendário segue o horário de Brasília.
+
+### Destinos e bolão
+
+Em **Ao clicar, abrir**, selecione Eventos ou Caravanas. O Admin consulta `GET /admin/notificacoes/destinos?destination=eventos` ou `caravanas` e permite manter a lista ou vincular um UUID em `targetId`. A API valida a publicação e o tipo na Core ao salvar e agendar. Avisos automáticos de novas publicações já incluem o vínculo. O Fan abre os detalhes pelo parâmetro `id` e avisa caso a publicação tenha sido removida. Campanhas antigas sem identificador abrem a lista.
+
+A fila existente consulta a Core com o segredo interno, sem outro agendador. O diagnóstico de `GET /internal/jobs/check` inclui `checks.bolao`. O processamento usa dois passos independentes.
+
+- `POST /internal/notificacoes/bolao` informa o próximo jogo em aberto e filtra os IDs dos sócios aptos que ainda não palpitaram. Há um aviso de abertura e um no último dia por partida. Se a primeira consulta ocorrer na véspera, só o último aviso é gerado. Antes do push, o serviço verifica novamente a elegibilidade. O jogo fecha à meia-noite de Brasília.
+- `GET /internal/notificacoes/bolao/resultados` fornece apenas acertos apurados com lançamento correspondente na carteira. Cada palpite tem uma chave única. A fila retoma a consulta após falhas e só avança o marcador ao completar todas as páginas. O aviso usa a quantidade creditada pela Core e nunca altera o saldo.
+
+Os avisos do bolão usam o grupo de atividades, no sino e no push, e abrem `/app/jogos/{jogoId}/ingressos`. Os resultados individuais não são campanhas coletivas. Publicar a Core primeiro, aplicar `20261229000200_destinos_bolao` no banco de Notificações juntamente com as migrations anteriores pendentes e atualizar Notificações, Fan e Admin. O marcador inicial evita avisos de créditos anteriores à migration. Rodar o diagnóstico sem processar a fila antes de ativar os envios.
+
 - E-mail e push: por padrão, são opcionais nas preferências de cada usuário; a caixa no app vem habilitada. O push depende da permissão do navegador, de HTTPS ou localhost, suporte do dispositivo e chaves VAPID. O e-mail precisa de SMTP configurado. Na ausência de configuração, as entregas de campanha ficam pendentes para tentativa posterior.
 - E-mail da Auth (verificação e recuperação) usa um segredo interno separado e o mesmo SMTP. É uma chamada imediata, sem fila persistente: se o serviço ou SMTP estiver indisponível, esse e-mail não é entregue automaticamente depois. Os tokens não são registrados no log.
 

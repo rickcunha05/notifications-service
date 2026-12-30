@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { run } = require('./agendar-notificacoes.cjs');
 
 const secret = 'chave-ficticia-para-o-teste-local'.repeat(2);
-const checks = { database: true, auth: true, core: true, activities: true, reminders: true, onesignal: true };
+const checks = { database: true, auth: true, core: true, activities: true, reminders: true, bolao: true, onesignal: true };
 const summary = { campaigns: 1, deliveries: 2 };
 const active = { enabled: 'true' };
 
