@@ -11,7 +11,13 @@ import {
 } from "./controller";
 import { NotificationService } from "./notification.service";
 import { WorkerService } from "./worker.service";
-import { AdminGuard, AuthMailGuard, JobGuard, UserGuard } from "./security";
+import {
+  AdminGuard,
+  AuthMailGuard,
+  CoreGuard,
+  JobGuard,
+  UserGuard,
+} from "./security";
 
 @Module({
   imports: [
@@ -33,6 +39,7 @@ import { AdminGuard, AuthMailGuard, JobGuard, UserGuard } from "./security";
     WorkerService,
     AdminGuard,
     AuthMailGuard,
+    CoreGuard,
     JobGuard,
     UserGuard,
     { provide: APP_GUARD, useClass: ThrottlerGuard },

@@ -86,6 +86,17 @@ export class AdminGuard implements CanActivate {
   }
 }
 @Injectable()
+export class CoreGuard implements CanActivate {
+  canActivate(context: ExecutionContext) {
+    const key = context.switchToHttp().getRequest().headers[
+      "x-notifications-key"
+    ];
+    if (!checkSecret(key, process.env.NOTIFICATIONS_INTERNAL_SECRET))
+      throw new UnauthorizedException();
+    return true;
+  }
+}
+@Injectable()
 export class JobGuard implements CanActivate {
   canActivate(context: ExecutionContext) {
     const req = context.switchToHttp().getRequest();

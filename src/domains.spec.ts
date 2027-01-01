@@ -55,3 +55,29 @@ it("usa os endereços oficiais da Auth, Core e Área do Sócio em produção", (
   configureServiceUrls(preview);
   expect(preview.AUTH_API_URL).toBeUndefined();
 });
+
+it("recusa mistura de serviços oficiais em Preview e Production", () => {
+  for (const [key, service] of Object.entries({
+    AUTH_API_URL: "auth",
+    BRAVA_API_URL: "api",
+    FAN_APP_URL: "areasocio",
+  })) {
+    const url = "https://" + service + ".bravailha.com.br";
+    const dev = url.replace("https://", "https://dev-");
+    expect(() =>
+      configureServiceUrls({ VERCEL_ENV: "preview", [key]: url }),
+    ).toThrow(key);
+    expect(() =>
+      configureServiceUrls({ VERCEL_ENV: "production", [key]: dev }),
+    ).toThrow(key);
+    expect(() =>
+      configureServiceUrls({
+        VERCEL_ENV: "preview",
+        [key]: "https://other.example.test",
+      }),
+    ).toThrow(key);
+    expect(() =>
+      configureServiceUrls({ VERCEL_ENV: "preview", [key]: dev }),
+    ).not.toThrow();
+  }
+});

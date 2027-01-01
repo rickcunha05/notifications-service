@@ -10,6 +10,11 @@ import { WorkerService } from "../src/brava/worker.service";
 
 const mockSendMail = jest.fn().mockResolvedValue({ messageId: "teste" });
 const mockSendPush = jest.fn().mockResolvedValue({ statusCode: 201 });
+const mockBackground: Promise<void>[] = [];
+jest.mock("@vercel/functions", () => ({
+  waitUntil: (task: Promise<void>) => mockBackground.push(task),
+}));
+const finishDispatch = () => Promise.all(mockBackground.splice(0));
 jest.mock("nodemailer", () => ({
   createTransport: () => ({ sendMail: mockSendMail }),
 }));
@@ -37,7 +42,15 @@ describe("Notificações — segurança, entrega e agendamentos", () => {
   let etapa = "";
   let matchTickets: object[] = [];
   let recibos = 0;
+  let failReceipt = false;
   let published = false;
+  let evento: {
+    id: string;
+    nome: string;
+    publicadoEm: string;
+    planosPermitidos: string[];
+  } | null = null;
+  let publicationTime: string | null = null;
   let results: object[] = [];
   const extraDues: {
     associationId: string;
@@ -127,6 +140,10 @@ describe("Notificações — segurança, entrega e agendamentos", () => {
         req.method === "POST"
       ) {
         recibos++;
+        if (failReceipt) {
+          res.writeHead(503).end();
+          return;
+        }
         res.end(JSON.stringify({ count: 1 }));
         return;
       }
@@ -165,13 +182,18 @@ describe("Notificações — segurança, entrega e agendamentos", () => {
         return;
       }
       if (url.pathname === "/internal/notificacoes/atividades") {
+        if (evento && url.searchParams.get("type") === "evento") {
+          res.end(JSON.stringify({ items: [evento], nextCursor: null }));
+          return;
+        }
         const items =
           published && url.searchParams.get("type") === "caravana"
             ? [
                 {
                   id: activityId,
                   nome: "Viagem",
-                  publicadoEm: url.searchParams.get("until"),
+                  destino: "Arena Fonte Nova · Salvador/BA",
+                  publicadoEm: publicationTime ?? url.searchParams.get("until"),
                 },
               ]
             : [];
@@ -483,6 +505,13 @@ describe("Notificações — segurança, entrega e agendamentos", () => {
       .set("Authorization", authHeader("admin"))
       .send(campaign)
       .expect(201);
+    await finishDispatch();
+    expect(mockSendPush).toHaveBeenCalled();
+    expect(
+      await db.inboxNotification.count({
+        where: { campaignId: created.body.id },
+      }),
+    ).toBe(1);
     await request(app.getHttpServer())
       .post("/internal/jobs/tick")
       .set("Authorization", `Bearer ${jobSecret}`)
@@ -573,6 +602,7 @@ describe("Notificações — segurança, entrega e agendamentos", () => {
       .set("Authorization", authHeader("admin"))
       .send({ scheduledAt: new Date(Date.now() + 86400000).toISOString() })
       .expect(200);
+    expect(mockBackground).toHaveLength(0);
     await request(app.getHttpServer())
       .post(`/admin/notificacoes/${created.body.id}/cancelar`)
       .set("Authorization", authHeader("admin"))
@@ -740,11 +770,7 @@ describe("Notificações — segurança, entrega e agendamentos", () => {
           channels: { push: true, app: false, email: false },
         })
         .expect(201);
-      const worker = app.get(WorkerService);
-      await worker.processCampaign();
-      for (let i = 0; i < 30 && (await worker.processDelivery()); i++) {
-        /* esvazia a fila isolada */
-      }
+      await finishDispatch();
       expect(sent).toEqual([[device.subscriptionId]]);
       await post("/remover", device).expect(200);
       expect((await post("/verificar", device)).body.subscribed).toBe(false);
@@ -781,7 +807,7 @@ describe("Notificações — segurança, entrega e agendamentos", () => {
           channels: { app: true, email: false, push: false },
         })
         .expect(201);
-      await app.get(WorkerService).processCampaign();
+      await finishDispatch();
       const inbox = await api
         .get("/me/notificacoes")
         .set("Authorization", authHeader(id))
@@ -824,11 +850,28 @@ describe("Notificações — segurança, entrega e agendamentos", () => {
       .send(payload)
       .expect(201);
     const worker = app.get(WorkerService);
-    await worker.processCampaign();
+    await finishDispatch();
     published = true;
+    publicationTime = new Date().toISOString();
+    await api
+      .post("/internal/jobs/imediato")
+      .set("x-notifications-key", secret)
+      .send({ tipo: "caravana", id: activityId, publicadoEm: publicationTime })
+      .expect(202);
+    await finishDispatch();
+    expect(
+      await db.inboxNotification.count({
+        where: { category: "caravana", targetId: activityId },
+      }),
+    ).toBe(1);
     await worker.automaticActivities();
     published = false;
     await worker.processCampaign();
+    expect(
+      await db.inboxNotification.count({
+        where: { category: "caravana", targetId: activityId },
+      }),
+    ).toBe(1);
     const inbox = await api
       .get("/me/notificacoes")
       .set("Authorization", authHeader("fan-1"))
@@ -842,6 +885,8 @@ describe("Notificações — segurança, entrega e agendamentos", () => {
         expect.objectContaining({
           destination: "caravanas",
           targetId: activityId,
+          title: "O Sport joga, a barra encosta",
+          message: "Caravana para Salvador disponível. Garanta sua vaga.",
         }),
       ]),
     );
@@ -849,6 +894,39 @@ describe("Notificações — segurança, entrega e agendamentos", () => {
       (await api.get(url + "/" + saved.body.id).set("Authorization", auth)).body
         .targetId,
     ).toBe(activityId);
+  });
+
+  it("avisa cadastrados em eventos abertos e respeita os planos nos exclusivos, sem duplicar", async () => {
+    const worker = app.get(WorkerService);
+    const plano = "c3b8319f-9c57-4ea7-a4ed-94545f243807";
+    const api = request(app.getHttpServer());
+    for (const [planosPermitidos, esperados] of [
+      [[], ["fan-1", "fan-2"]],
+      [[jogoId, plano], ["fan-1"]],
+      [[jogoId], []],
+    ] as [string[], string[]][]) {
+      const id = require("node:crypto").randomUUID() as string;
+      const publicadoEm = new Date().toISOString();
+      evento = { id, nome: "Festa", publicadoEm, planosPermitidos };
+      try {
+        await api
+          .post("/internal/jobs/imediato")
+          .set("x-notifications-key", secret)
+          .send({ tipo: "evento", id, publicadoEm })
+          .expect(202);
+        await finishDispatch();
+        await worker.automaticActivities();
+        await worker.processCampaign();
+        const rows = await db.inboxNotification.findMany({
+          where: { category: "evento", targetId: id },
+          select: { recipientId: true },
+          orderBy: { recipientId: "asc" },
+        });
+        expect(rows.map((row) => row.recipientId)).toEqual(esperados);
+      } finally {
+        evento = null;
+      }
+    }
   });
 
   it("avisa a rodada uma vez por etapa e cada acerto apenas ao seu titular", async () => {
@@ -872,6 +950,18 @@ describe("Notificações — segurança, entrega e agendamentos", () => {
     await expect(worker.automaticPoolResults()).rejects.toThrow();
     expect((await state()).value).toBe(before.value);
     results = validResults;
+    await request(app.getHttpServer())
+      .post("/internal/jobs/imediato")
+      .set("x-notifications-key", secret)
+      .send({ tipo: "resultado-bolao", id: jogoId })
+      .expect(202);
+    await finishDispatch();
+    expect((await state()).value).toBe(before.value);
+    expect(
+      await db.inboxNotification.count({
+        where: { autoKey: { startsWith: "bolao:resultado:" } },
+      }),
+    ).toBe(2);
     await worker.automaticPoolResults();
     await worker.automaticPoolResults();
     expect(Date.parse((await state()).value)).toBeGreaterThanOrEqual(
@@ -910,7 +1000,7 @@ describe("Notificações — segurança, entrega e agendamentos", () => {
       {
         id: jogoId,
         authUserId: "fan-1",
-        oferta: { confronto: "Sport × Visitante" },
+        oferta: { confronto: "Sport × Náutico" },
       },
     ];
     await worker.automaticMatchTickets();
@@ -923,8 +1013,120 @@ describe("Notificações — segurança, entrega e agendamentos", () => {
       recipientId: "fan-1",
       targetId: jogoId,
       destination: "ingressos",
+      title: "Seu ingresso chegou!",
+      message: "Sport × Náutico — Sigam a banda, 90 minutos de alento!",
     });
     expect(recibos).toBe(2);
     matchTickets = [];
+  });
+  it("restringe o disparo à Core e rejeita destinatário ou mensagem fornecidos", async () => {
+    const post = () =>
+      request(app.getHttpServer()).post("/internal/jobs/imediato");
+    const input = { tipo: "ingresso-jogo", id: jogoId };
+    await post()
+      .set("Authorization", "Bearer " + jobSecret)
+      .send(input)
+      .expect(401);
+    await post()
+      .set("x-notifications-key", secret)
+      .send({ ...input, authUserId: "fan-2" })
+      .expect(400);
+    await post()
+      .set("x-notifications-key", secret)
+      .send({ ...input, message: "teste" })
+      .expect(400);
+    await post()
+      .set("x-notifications-key", secret)
+      .send({ tipo: "campanha", id: jogoId })
+      .expect(400);
+    expect(mockBackground).toHaveLength(0);
+  });
+  it("prioriza o ingresso, concorre com o agendador e recupera falha sem duplicar o push", async () => {
+    const worker = app.get(WorkerService);
+    await db.preference.update({
+      where: { userId_category: { userId: "fan-1", category: "ingressos" } },
+      data: { app: true, push: true },
+    });
+    const id = "c83d6095-ceec-448d-a4ed-4f3872af4568";
+    const other = "dab7a5af-7d92-495e-a38b-d90755e2b70a";
+    matchTickets = [other, id].map((key) => ({
+      id: key,
+      authUserId: "fan-1",
+      oferta: { confronto: "Sport × Náutico" },
+    }));
+    const post = () =>
+      request(app.getHttpServer())
+        .post("/internal/jobs/imediato")
+        .set("x-notifications-key", secret)
+        .send({ tipo: "ingresso-jogo", id })
+        .expect(202);
+    const where = {
+      notification: { autoKey: "ingresso-jogo:" + id },
+      channel: "push",
+    };
+    const delivery = () => db.delivery.findFirstOrThrow({ where });
+    mockSendPush.mockClear().mockRejectedValueOnce(new Error("rede"));
+    failReceipt = true;
+    try {
+      await Promise.all([post(), post()]);
+      await finishDispatch();
+    } finally {
+      failReceipt = false;
+    }
+    expect(
+      await db.inboxNotification.count({
+        where: { autoKey: "ingresso-jogo:" + other },
+      }),
+    ).toBe(0);
+    expect(await delivery()).toMatchObject({ status: "pendente", attempts: 1 });
+    expect(mockSendPush).toHaveBeenCalledTimes(1);
+    await db.delivery.updateMany({
+      where,
+      data: { nextAttemptAt: new Date(0) },
+    });
+    matchTickets = matchTickets.slice(1);
+    await Promise.all([
+      post(),
+      worker.automaticMatchTickets(),
+      worker.processDelivery(),
+    ]);
+    await finishDispatch();
+    expect(await db.delivery.count({ where })).toBe(1);
+    expect(await delivery()).toMatchObject({ status: "enviada", attempts: 2 });
+    expect(mockSendPush).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(mockSendPush.mock.calls[1][1])).toMatchObject({
+      destination: "/app/ingressos?id=" + id,
+      title: "Seu ingresso chegou!",
+    });
+    matchTickets = [];
+    const api = request(app.getHttpServer());
+    const path = "/admin/notificacoes/operacao";
+    const row = await delivery();
+    const retry = () =>
+      api.post("/admin/notificacoes/entregas/" + row.id + "/repetir");
+    await api.get(path).set("Authorization", authHeader("fan-1")).expect(403);
+    await retry().set("Authorization", authHeader("admin")).expect(409);
+    await db.delivery.update({
+      where: { id: row.id },
+      data: { status: "falhou", attempts: 5, sentAt: null },
+    });
+    const status = (
+      await api.get(path).set("Authorization", authHeader("admin")).expect(200)
+    ).body;
+    expect(status.lastRun).toBeTruthy();
+    expect(status.items).toContainEqual(
+      expect.objectContaining({ id: row.id, attempts: 5 }),
+    );
+    expect(JSON.stringify(status)).not.toMatch(
+      /recipientId|targetId|endpoint|lastError/,
+    );
+    await retry().set("Authorization", authHeader("fan-1")).expect(403);
+    const results = await Promise.all(
+      [1, 2].map(() => retry().set("Authorization", authHeader("admin"))),
+    );
+    expect(results.map((r) => r.status).sort()).toEqual([202, 409]);
+    await finishDispatch();
+    expect(await delivery()).toMatchObject({ status: "enviada", attempts: 1 });
+    expect(mockSendPush).toHaveBeenCalledTimes(3);
   });
 });
