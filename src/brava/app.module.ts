@@ -13,6 +13,7 @@ import { NotificationService } from "./notification.service";
 import { WorkerService } from "./worker.service";
 import {
   AdminGuard,
+  MonitorGuard,
   AuthMailGuard,
   CoreGuard,
   JobGuard,
@@ -38,6 +39,7 @@ import {
     NotificationService,
     WorkerService,
     AdminGuard,
+    MonitorGuard,
     AuthMailGuard,
     CoreGuard,
     JobGuard,

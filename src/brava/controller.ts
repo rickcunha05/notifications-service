@@ -3,6 +3,7 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   HttpCode,
   Param,
   Patch,
@@ -23,6 +24,7 @@ import { Db } from "./db";
 import { WorkerService } from "./worker.service";
 import {
   AdminGuard,
+  MonitorGuard,
   AuthMailGuard,
   CoreGuard,
   JobGuard,
@@ -146,16 +148,14 @@ export class NotificationsController {
     );
   }
   @Get("admin/notificacoes/operacao")
-  @UseGuards(AdminGuard)
-  operation(@Req() req: any, @Query("page") page?: string) {
-    return this.worker.operation(
-      req.identity.rolesAdmin,
-      parse(pageSchema, page),
-    );
+  @UseGuards(MonitorGuard)
+  @Header("Cache-Control", "private, no-store")
+  operation(@Query("page") page?: string) {
+    return this.worker.operation(parse(pageSchema, page));
   }
 
   @Post("admin/notificacoes/entregas/:id/repetir")
-  @UseGuards(AdminGuard)
+  @UseGuards(MonitorGuard)
   @HttpCode(202)
   retry(@Req() req: any, @Param("id") id: string) {
     return this.worker.retryFailed(parse(idSchema, id), req.identity);
