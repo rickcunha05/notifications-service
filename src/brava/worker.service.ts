@@ -1165,50 +1165,65 @@ export class WorkerService {
     };
   }
 
-  private failedFilter(roles: string[]): Prisma.DeliveryWhereInput {
-    const all = roles.some((role) =>
-      ["admin_master", "admin", "presidencia", "diretoria"].includes(role),
-    );
-    return {
-      status: "falhou",
-      sentAt: null,
-      notification: {
-        canceledAt: null,
-        ...(all ? {} : { campaignId: { not: null } }),
-      },
-    };
-  }
+  private readonly failedFilter: Prisma.DeliveryWhereInput = {
+    status: "falhou",
+    sentAt: null,
+    notification: { canceledAt: null },
+  };
 
-  async operation(roles: string[], page: number) {
-    const failed = this.failedFilter(roles);
+  async operation(page: number) {
+    const failed = this.failedFilter;
     const perPage = 10;
-    const [state, total, items, pending] = await this.db.$transaction([
-      this.db.jobState.findUnique({ where: { key: "fila:ultimo-ciclo" } }),
-      this.db.delivery.count({ where: failed }),
-      this.db.delivery.findMany({
-        where: failed,
-        orderBy: [{ nextAttemptAt: "desc" }, { id: "asc" }],
-        take: perPage,
-        skip: (page - 1) * perPage,
-        select: {
-          id: true,
-          channel: true,
-          attempts: true,
-          notification: { select: { category: true, createdAt: true } },
-        },
-      }),
-      this.db.delivery.count({
-        where: {
-          notification: failed.notification,
-          status: { in: ["pendente", "processando"] },
-        },
-      }),
-    ]);
+    const desde = new Date(Date.now() - 30 * 86400000);
+    const [state, total, items, pending, history, waitingChannel] =
+      await this.db.$transaction([
+        this.db.jobState.findUnique({ where: { key: "fila:ultimo-ciclo" } }),
+        this.db.delivery.count({ where: failed }),
+        this.db.delivery.findMany({
+          where: failed,
+          orderBy: [{ nextAttemptAt: "desc" }, { id: "asc" }],
+          take: perPage,
+          skip: (page - 1) * perPage,
+          select: {
+            id: true,
+            channel: true,
+            attempts: true,
+            notification: { select: { category: true, createdAt: true } },
+          },
+        }),
+        this.db.delivery.count({
+          where: {
+            notification: failed.notification,
+            status: { in: ["pendente", "processando"] },
+          },
+        }),
+        this.db.jobState.findMany({
+          where: {
+            key: { startsWith: "fila:falha:" },
+            updatedAt: { gte: desde },
+          },
+          orderBy: { updatedAt: "desc" },
+          take: 20,
+          select: { updatedAt: true, value: true },
+        }),
+        this.db.delivery.count({
+          where: {
+            notification: failed.notification,
+            status: "pendente",
+            lastError: "Canal não configurado.",
+          },
+        }),
+      ]);
     return {
       page,
       perPage,
       total,
       pending,
+      waitingChannel,
+      history: history.map((h) => ({
+        at: h.updatedAt,
+        stages: h.value.split(",").filter(Boolean),
+      })),
       items,
       lastRun: state?.updatedAt ?? null,
       failures: state ? state.value.split(",").filter(Boolean) : [],
@@ -1218,10 +1233,10 @@ export class WorkerService {
     };
   }
 
-  async retryFailed(id: string, actor: { id: string; rolesAdmin: string[] }) {
+  async retryFailed(id: string, actor: { id: string }) {
     await this.db.$transaction(async (tx) => {
       const result = await tx.delivery.updateMany({
-        where: { id, ...this.failedFilter(actor.rolesAdmin) },
+        where: { id, ...this.failedFilter },
         data: {
           status: "pendente",
           attempts: 0,
@@ -1282,6 +1297,21 @@ export class WorkerService {
       create: { key, value },
       update: { value, updatedAt: new Date() },
     });
+    if (failures.length) {
+      try {
+        await this.db.jobState.create({
+          data: { key: "fila:falha:" + randomUUID(), value },
+        });
+        await this.db.jobState.deleteMany({
+          where: {
+            key: { startsWith: "fila:falha:" },
+            updatedAt: { lt: new Date(Date.now() - 30 * 86400000) },
+          },
+        });
+      } catch {
+        this.logger.warn("Não foi possível registrar o histórico da fila.");
+      }
+    }
     return { campaigns, deliveries, failures };
   }
 }

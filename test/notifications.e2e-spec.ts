@@ -68,12 +68,20 @@ describe("Notificações — segurança, entrega e agendamentos", () => {
       res.setHeader("content-type", "application/json");
       if (req.url === "/me") {
         const id = req.headers.authorization?.split(" ")[1]?.split(".")[0];
-        if (!["admin", "fan-1", "fan-2"].includes(id || "")) {
+        if (!["master", "admin", "fan-1", "fan-2"].includes(id || "")) {
           res.writeHead(401).end("{}");
           return;
         }
         res.end(
-          JSON.stringify({ id, rolesAdmin: id === "admin" ? ["admin"] : [] }),
+          JSON.stringify({
+            id,
+            rolesAdmin:
+              id === "master"
+                ? ["admin_master"]
+                : id === "admin"
+                ? ["admin"]
+                : [],
+          }),
         );
         return;
       }
@@ -1105,15 +1113,23 @@ describe("Notificações — segurança, entrega e agendamentos", () => {
     const retry = () =>
       api.post("/admin/notificacoes/entregas/" + row.id + "/repetir");
     await api.get(path).set("Authorization", authHeader("fan-1")).expect(403);
-    await retry().set("Authorization", authHeader("admin")).expect(409);
+    await api.get(path).set("Authorization", authHeader("admin")).expect(403);
+    await retry().set("Authorization", authHeader("admin")).expect(403);
+    await db.jobState.create({
+      data: { key: "fila:falha:teste-monitor", value: "atividades" },
+    });
+    await retry().set("Authorization", authHeader("master")).expect(409);
     await db.delivery.update({
       where: { id: row.id },
       data: { status: "falhou", attempts: 5, sentAt: null },
     });
     const status = (
-      await api.get(path).set("Authorization", authHeader("admin")).expect(200)
+      await api.get(path).set("Authorization", authHeader("master")).expect(200)
     ).body;
     expect(status.lastRun).toBeTruthy();
+    expect(status.history).toContainEqual(
+      expect.objectContaining({ stages: ["atividades"] }),
+    );
     expect(status.items).toContainEqual(
       expect.objectContaining({ id: row.id, attempts: 5 }),
     );
@@ -1122,7 +1138,7 @@ describe("Notificações — segurança, entrega e agendamentos", () => {
     );
     await retry().set("Authorization", authHeader("fan-1")).expect(403);
     const results = await Promise.all(
-      [1, 2].map(() => retry().set("Authorization", authHeader("admin"))),
+      [1, 2].map(() => retry().set("Authorization", authHeader("master"))),
     );
     expect(results.map((r) => r.status).sort()).toEqual([202, 409]);
     await finishDispatch();

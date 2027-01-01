@@ -86,6 +86,18 @@ export class AdminGuard implements CanActivate {
   }
 }
 @Injectable()
+export class MonitorGuard implements CanActivate {
+  canActivate(context: ExecutionContext) {
+    const identity = context.switchToHttp().getRequest().identity as
+      | Identity
+      | undefined;
+    if (!identity?.rolesAdmin.includes("admin_master")) {
+      throw new ForbiddenException("Monitoramento restrito ao Admin master.");
+    }
+    return true;
+  }
+}
+@Injectable()
 export class CoreGuard implements CanActivate {
   canActivate(context: ExecutionContext) {
     const key = context.switchToHttp().getRequest().headers[
