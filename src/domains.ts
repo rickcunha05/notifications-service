@@ -49,14 +49,43 @@ export function corsOrigins(env: Record<string, unknown>): string[] {
 }
 
 export function configureServiceUrls(env: NodeJS.ProcessEnv) {
-  if (env.NODE_ENV !== "production" || env.VERCEL_ENV === "preview") return;
+  const preview = env.VERCEL_ENV === "preview";
+  if (
+    !preview &&
+    env.VERCEL_ENV !== "production" &&
+    env.NODE_ENV !== "production"
+  )
+    return;
   const defaults = {
     AUTH_API_URL: "https://auth.bravailha.com.br",
     BRAVA_API_URL: "https://api.bravailha.com.br",
     FAN_APP_URL: "https://areasocio.bravailha.com.br",
   };
   for (const [key, url] of Object.entries(defaults)) {
-    if (!env[key] || /^https?:\/\/[a-z0-9.-]+\.vercel\.app\/?$/i.test(env[key]))
-      env[key] = url;
+    if (
+      !env[key] ||
+      /^https?:\/\/[a-z0-9.-]+\.vercel\.app\/?$/i.test(env[key])
+    ) {
+      if (!preview) env[key] = url;
+      else if (env[key])
+        throw new Error(key + " exige o domínio de desenvolvimento.");
+      continue;
+    }
+    if (!URL.canParse(env[key]!)) throw new Error(key + " inválida.");
+    const configured = new URL(env[key]!);
+    const expected = preview ? url.replace("https://", "https://dev-") : url;
+    if (
+      configured.protocol !== "https:" ||
+      configured.username ||
+      configured.password ||
+      configured.search ||
+      configured.hash ||
+      (["preview", "production"].includes(env.VERCEL_ENV ?? "") &&
+        (configured.origin !== expected || configured.pathname !== "/")) ||
+      ((configured.hostname.replace(/\.$/, "").endsWith(".bravailha.com.br") ||
+        configured.hostname === "bravailha.com.br") &&
+        configured.origin !== expected)
+    )
+      throw new Error(key + " incompatível com o ambiente.");
   }
 }

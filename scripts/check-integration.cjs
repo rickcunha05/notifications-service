@@ -122,7 +122,7 @@ async function validarBolao(sports, jogoId, brava, token, secret, tick, inbox, t
    for(let i=0;i<3;i++) await tick();
    const result=await call(notifications,'/me/notificacoes',{token:fan.accessToken});
    const titles=result.items.map(i=>i.title);
-   for(const title of ['Aviso de teste','Seu plano vence hoje','Novo evento da torcida']) if(!titles.includes(title)) throw Error(`Notificação esperada ausente: ${title}.`);
+   for(const title of ['Aviso de teste','Seu plano vence hoje','Tem encontro da Brava!']) if(!titles.includes(title)) throw Error(`Notificação esperada ausente: ${title}.`);
    const again=await call(notifications,'/me/notificacoes',{token:fan.accessToken}); if(again.items.length!==result.items.length) throw Error('Notificações duplicadas.');
    if (sports) {
      const inbox = () => call(notifications, '/me/notificacoes', { token: fan.accessToken });

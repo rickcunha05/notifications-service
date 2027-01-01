@@ -1,11 +1,20 @@
 import { z } from "zod";
-import { Injectable, Logger } from "@nestjs/common";
+import { ConflictException, Injectable, Logger } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
+import { waitUntil } from "@vercel/functions";
 import { randomUUID } from "node:crypto";
 import * as nodemailer from "nodemailer";
 import * as webpush from "web-push";
 import { checkOneSignalAccess, pushConfig, sendOneSignal } from "./onesignal";
 import { Db } from "./db";
+import {
+  activityMessage,
+  matchTicketMessage,
+  poolMessage,
+  poolResultMessage,
+  renewalMessage,
+  ticketMessage,
+} from "./automatic-messages";
 import {
   audienceSchema,
   categoryGroup,
@@ -19,8 +28,32 @@ type Recipient = {
   nome: string | null;
   setor: string | null;
 };
-type Membership = { userId: string; active: boolean; planId: string | null };
+type Membership = {
+  userId: string;
+  active: boolean;
+  planId: string | null;
+  bloqueado?: boolean;
+};
 type Page<T> = { items: T[]; nextCursor: string | null };
+type Immediate =
+  | { tipo: "campanha" | "ingresso-jogo" | "resultado-bolao"; id: string }
+  | { tipo: "evento" | "caravana"; id: string; publicadoEm: string };
+type Activity = {
+  id: string;
+  nome: string;
+  destino?: string;
+  planosPermitidos?: string[];
+  publicadoEm: string;
+};
+
+function dueDelivery(now: Date): Prisma.DeliveryWhereInput {
+  return {
+    OR: [
+      { status: "pendente", nextAttemptAt: { lte: now } },
+      { status: "processando", leaseUntil: { lt: now } },
+    ],
+  };
+}
 const roundSchema = z.object({
   rodada: z
     .object({
@@ -64,6 +97,76 @@ const plusDays = (date: string, n: number) => {
 export class WorkerService {
   private readonly logger = new Logger(WorkerService.name);
   constructor(private readonly db: Db) {}
+  dispatch(input: Immediate) {
+    waitUntil(
+      this.immediate(input).catch(() => {
+        this.logger.warn(
+          `Disparo imediato de ${input.tipo} pendente. A fila fará nova tentativa.`,
+        );
+      }),
+    );
+  }
+
+  // O envio rápido e o agendador disputam a mesma reserva de entrega.
+  // Limite o trabalho desta invocação. O restante continua persistido.
+  private async immediate(input: Immediate) {
+    const deadline = Date.now() + 20000;
+    if (input.tipo === "ingresso-jogo") {
+      return this.automaticMatchTickets(input.id);
+    }
+    if (input.tipo === "resultado-bolao") {
+      await this.automaticPoolResults(input.id);
+      return this.sendPendingPush(
+        {
+          category: "bolao",
+          targetId: input.id,
+          autoKey: { startsWith: "bolao:resultado:" },
+        },
+        deadline,
+      );
+    }
+    let campaignId = input.id;
+    if ("publicadoEm" in input) {
+      const params = new URLSearchParams({
+        type: input.tipo,
+        id: input.id,
+        since: input.publicadoEm,
+        until: input.publicadoEm,
+      });
+      const data = await this.brava<Page<Activity>>(
+        "/internal/notificacoes/atividades?" + params,
+      );
+      const activity = data?.items.find(
+        (item) =>
+          item.id === input.id && item.publicadoEm === input.publicadoEm,
+      );
+      if (!activity) return;
+      campaignId = await this.activityCampaign(input.tipo, activity);
+    }
+    do {
+      const processed = await this.processCampaign([], campaignId);
+      await this.sendPendingPush({ campaignId }, deadline);
+      if (!processed) break;
+    } while (Date.now() < deadline);
+  }
+
+  private async sendPendingPush(
+    notification: Prisma.InboxNotificationWhereInput,
+    deadline: number,
+  ) {
+    do {
+      const batch = await this.db.delivery.findMany({
+        where: { notification, channel: "push", ...dueDelivery(new Date()) },
+        select: { id: true },
+        orderBy: { id: "asc" },
+        take: 5,
+      });
+      await Promise.all(
+        batch.map((row) => this.processDelivery(undefined, row.id)),
+      );
+      if (batch.length < 5) break;
+    } while (Date.now() < deadline);
+  }
   private async internal<T>(
     base: string,
     path: string,
@@ -152,7 +255,7 @@ export class WorkerService {
         row = await tx.inboxNotification.upsert({
           where: { autoKey: data.autoKey },
           create,
-          update: {},
+          update: { autoKey: data.autoKey },
         });
       else if (data.campaignId)
         row = await tx.inboxNotification.upsert({
@@ -183,10 +286,11 @@ export class WorkerService {
         });
     });
   }
-  async processCampaign(failures?: string[]) {
+  async processCampaign(failures?: string[], campaignId?: string) {
     const now = new Date();
     const row = await this.db.campaign.findFirst({
       where: {
+        id: campaignId,
         OR: [
           { status: "agendada", scheduledAt: { lte: now } },
           { status: "processando", leaseUntil: { lt: now } },
@@ -213,7 +317,23 @@ export class WorkerService {
     });
     if (!claimed.count) return false;
     try {
-      const audience = audienceSchema.parse(row.audience);
+      const eventoAutomatico =
+        row.category === "evento" && row.autoKey?.startsWith("evento:");
+      const restricao = eventoAutomatico
+        ? z
+            .object({
+              type: z.literal("socios"),
+              planosPermitidos: z.array(z.string().min(1)).nonempty(),
+            })
+            .strict()
+            .safeParse(row.audience)
+        : null;
+      const planos = restricao?.success
+        ? restricao.data.planosPermitidos
+        : null;
+      const audience = audienceSchema.parse(
+        planos ? { type: "socios" } : row.audience,
+      );
       const channels = channelsSchema.parse(row.channels);
       const users = await this.auth<Page<Recipient>>(
         `/internal/notificacoes/destinatarios${
@@ -241,6 +361,12 @@ export class WorkerService {
       const byId = new Map(memberships.items.map((m) => [m.userId, m]));
       for (const user of users.items) {
         const member = byId.get(user.id);
+        if (eventoAutomatico && member?.bloqueado) continue;
+        if (
+          planos &&
+          (!member?.active || !member.planId || !planos.includes(member.planId))
+        )
+          continue;
         const matches = pool
           ? pool.eligibleIds.includes(user.id)
           : audience.type === "todos" ||
@@ -327,10 +453,7 @@ export class WorkerService {
         await this.createIndividual({
           recipientId: item.userId,
           autoKey: `vencimento:${item.associationId}:${item.due}:${days}`,
-          title: days
-            ? `Seu plano vence em ${days} dias`
-            : "Seu plano vence hoje",
-          message: `O plano ${item.plan} vence em ${when}. Acesse os pagamentos para conferir.`,
+          ...renewalMessage(item.plan, when, days),
           category: "cobranca",
           destination: "pagamentos",
           channels: { app: true, email: true, push: true },
@@ -347,7 +470,7 @@ export class WorkerService {
     if (cursor)
       throw new Error("Limite de processamento de vencimentos excedido.");
   }
-  async automaticMatchTickets() {
+  async automaticMatchTickets(ticketId?: string) {
     // A Core mantém o aviso pendente até a caixa de entrada e as entregas serem persistidas.
     const data = await this.brava<{
       items: {
@@ -355,15 +478,18 @@ export class WorkerService {
         authUserId: string;
         oferta: { confronto: string };
       }[];
-    }>("/internal/notificacoes/ingressos-jogos");
+    }>(
+      "/internal/notificacoes/ingressos-jogos" +
+        (ticketId ? "?id=" + encodeURIComponent(ticketId) : ""),
+    );
     if (!data) throw new Error("Ingressos de jogos indisponíveis.");
     const ids: string[] = [];
     for (const item of data.items) {
+      if (ticketId && item.id !== ticketId) continue;
       await this.createIndividual({
         recipientId: item.authUserId,
         autoKey: "ingresso-jogo:" + item.id,
-        title: "Seu ingresso chegou!",
-        message: item.oferta.confronto + ". Baixe o PDF em Meus ingressos.",
+        ...matchTicketMessage(item.oferta.confronto),
         category: "ingresso",
         destination: "ingressos",
         targetId: item.id,
@@ -371,10 +497,27 @@ export class WorkerService {
       });
       ids.push(item.id);
     }
-    if (ids.length)
-      await this.brava("/internal/notificacoes/ingressos-jogos/confirmar", {
-        ids,
-      });
+    // A confirmação da Core e o envio usam o registro já persistido.
+    // Uma falha em uma das chamadas não deve interromper a outra.
+    const operations = await Promise.allSettled([
+      ...(ids.length
+        ? [
+            this.brava("/internal/notificacoes/ingressos-jogos/confirmar", {
+              ids,
+            }),
+          ]
+        : []),
+      ...(ticketId
+        ? [
+            this.sendPendingPush(
+              { autoKey: "ingresso-jogo:" + ticketId },
+              Date.now() + 20000,
+            ),
+          ]
+        : []),
+    ]);
+    if (operations.some((result) => result.status === "rejected"))
+      throw new Error("Processamento do ingresso pendente.");
   }
 
   async automaticTickets() {
@@ -406,8 +549,7 @@ export class WorkerService {
         await this.createIndividual({
           recipientId: item.userId,
           autoKey: `ingresso:${item.id}:${date}`,
-          title: "Seu ingresso está disponível",
-          message: `Hoje é dia de ${item.nome}. Acesse Meus ingressos para apresentar seu código.`,
+          ...ticketMessage(item.tipo, item.nome),
           category: "ingresso",
           destination: "ingressos",
           channels: { app: true, email: true, push: true },
@@ -420,6 +562,34 @@ export class WorkerService {
     if (cursor)
       throw new Error("Limite de processamento de ingressos excedido.");
   }
+  private async activityCampaign(type: "evento" | "caravana", item: Activity) {
+    const autoKey = `${type}:${item.id}:${item.publicadoEm}`;
+    const row = await this.db.campaign.upsert({
+      where: { autoKey },
+      create: {
+        autoKey,
+        ...activityMessage(type, item),
+        category: type,
+        targetId: item.id,
+        destination: type === "evento" ? "eventos" : "caravanas",
+        // A ausência do campo em versões antigas da Core nunca amplia o público.
+        audience:
+          type === "evento" && Array.isArray(item.planosPermitidos)
+            ? item.planosPermitidos.length
+              ? { type: "socios", planosPermitidos: item.planosPermitidos }
+              : { type: "todos" }
+            : { type: "socios" },
+        channels: { app: true, email: true, push: true },
+        actorId: "sistema",
+        status: "agendada",
+        scheduledAt: new Date(),
+      },
+      update: { autoKey },
+      select: { id: true },
+    });
+    return row.id;
+  }
+
   async automaticActivities() {
     const state = await this.db.jobState.findUnique({
       where: { key: "atividades:watermark" },
@@ -443,10 +613,7 @@ export class WorkerService {
       let cursor: string | null = null;
       let pages = 0;
       do {
-        const data: {
-          items: { id: string; nome: string; publicadoEm: string }[];
-          nextCursor: string | null;
-        } | null = await this.brava(
+        const data: Page<Activity> | null = await this.brava(
           `/internal/notificacoes/atividades?type=${type}&since=${encodeURIComponent(
             since,
           )}&until=${encodeURIComponent(until.toISOString())}${
@@ -456,27 +623,7 @@ export class WorkerService {
         if (!data) throw new Error("Atividades indisponíveis.");
         for (const item of data.items) {
           if (new Date(item.publicadoEm) > until) continue;
-          const autoKey = `${type}:${item.id}:${item.publicadoEm}`;
-          await this.db.campaign.upsert({
-            where: { autoKey },
-            create: {
-              autoKey,
-              title:
-                type === "evento"
-                  ? "Novo evento da torcida"
-                  : "Nova caravana da torcida",
-              message: `${item.nome} está disponível. Confira os detalhes no aplicativo.`,
-              category: type,
-              targetId: item.id,
-              destination: type === "evento" ? "eventos" : "caravanas",
-              audience: { type: "socios" },
-              channels: { app: true, email: true, push: true },
-              actorId: "sistema",
-              status: "agendada",
-              scheduledAt: new Date(),
-            },
-            update: {},
-          });
+          await this.activityCampaign(type, item);
         }
         cursor = data.nextCursor;
         pages++;
@@ -511,12 +658,7 @@ export class WorkerService {
         actorId: "sistema",
         status: "agendada",
         scheduledAt: new Date(),
-        title: last ? "Última chance!" : "Bolão aberto!",
-        message: last
-          ? "O bolão de " +
-            rodada.confronto +
-            " encerra hoje às 23h59 (Brasília)."
-          : "Registre seu palpite para " + rodada.confronto + ".",
+        ...poolMessage(rodada.confronto, last),
         category: "bolao",
         destination: "bolao",
         targetId: rodada.jogoId,
@@ -526,7 +668,7 @@ export class WorkerService {
     });
   }
 
-  async automaticPoolResults() {
+  async automaticPoolResults(jogoId?: string) {
     const key = "bolao:resultados";
     const state = await this.db.jobState.findUniqueOrThrow({ where: { key } });
     const until = new Date().toISOString();
@@ -536,11 +678,13 @@ export class WorkerService {
       Math.max(Date.parse(since), Date.parse(until) - 60000),
     ).toISOString();
     const params = new URLSearchParams({ since, until });
+    if (jogoId) params.set("jogoId", jogoId);
     for (let page = 0; page < 1000; page++) {
       const result = resultsSchema.parse(
         await this.brava("/internal/notificacoes/bolao/resultados?" + params),
       );
       for (const item of result.items) {
+        if (jogoId && item.jogoId !== jogoId) continue;
         const autoKey = "bolao:resultado:" + item.id;
         if (
           await this.db.inboxNotification.findUnique({
@@ -561,15 +705,13 @@ export class WorkerService {
           category: "bolao",
           destination: "bolao",
           targetId: item.jogoId,
-          title: item.exato ? "Na mosca!" : "Você acertou o resultado!",
-          message:
-            (item.exato ? "Você acertou o placar e ganhou " : "Você ganhou ") +
-            item.pontos +
-            " pontos no bolão.",
+          ...poolResultMessage(item.exato, item.pontos),
           channels: { app: true, push: true, email: false },
         });
       }
       if (!result.nextCursor) {
+        // Apenas a varredura completa pode avançar o marcador compartilhado.
+        if (jogoId) return;
         await this.db.jobState.updateMany({
           where: { key, value: since },
           data: { value: next },
@@ -631,28 +773,17 @@ export class WorkerService {
     }
     return false;
   }
-  async processDelivery(failures?: string[]) {
+  async processDelivery(failures?: string[], deliveryId?: string) {
     const now = new Date();
     const row = await this.db.delivery.findFirst({
-      where: {
-        OR: [
-          { status: "pendente", nextAttemptAt: { lte: now } },
-          { status: "processando", leaseUntil: { lt: now } },
-        ],
-      },
+      where: { id: deliveryId, ...dueDelivery(now) },
       orderBy: [{ nextAttemptAt: "asc" }, { id: "asc" }],
       include: { notification: true },
     });
     if (!row) return false;
     const leaseId = randomUUID();
     const claimed = await this.db.delivery.updateMany({
-      where: {
-        id: row.id,
-        OR: [
-          { status: "pendente", nextAttemptAt: { lte: now } },
-          { status: "processando", leaseUntil: { lt: now } },
-        ],
-      },
+      where: { id: row.id, ...dueDelivery(now) },
       data: {
         status: "processando",
         leaseId,
@@ -1034,6 +1165,89 @@ export class WorkerService {
     };
   }
 
+  private failedFilter(roles: string[]): Prisma.DeliveryWhereInput {
+    const all = roles.some((role) =>
+      ["admin_master", "admin", "presidencia", "diretoria"].includes(role),
+    );
+    return {
+      status: "falhou",
+      sentAt: null,
+      notification: {
+        canceledAt: null,
+        ...(all ? {} : { campaignId: { not: null } }),
+      },
+    };
+  }
+
+  async operation(roles: string[], page: number) {
+    const failed = this.failedFilter(roles);
+    const perPage = 10;
+    const [state, total, items, pending] = await this.db.$transaction([
+      this.db.jobState.findUnique({ where: { key: "fila:ultimo-ciclo" } }),
+      this.db.delivery.count({ where: failed }),
+      this.db.delivery.findMany({
+        where: failed,
+        orderBy: [{ nextAttemptAt: "desc" }, { id: "asc" }],
+        take: perPage,
+        skip: (page - 1) * perPage,
+        select: {
+          id: true,
+          channel: true,
+          attempts: true,
+          notification: { select: { category: true, createdAt: true } },
+        },
+      }),
+      this.db.delivery.count({
+        where: {
+          notification: failed.notification,
+          status: { in: ["pendente", "processando"] },
+        },
+      }),
+    ]);
+    return {
+      page,
+      perPage,
+      total,
+      pending,
+      items,
+      lastRun: state?.updatedAt ?? null,
+      failures: state ? state.value.split(",").filter(Boolean) : [],
+      delayed: state
+        ? Date.now() - state.updatedAt.getTime() > 15 * 60000
+        : null,
+    };
+  }
+
+  async retryFailed(id: string, actor: { id: string; rolesAdmin: string[] }) {
+    await this.db.$transaction(async (tx) => {
+      const result = await tx.delivery.updateMany({
+        where: { id, ...this.failedFilter(actor.rolesAdmin) },
+        data: {
+          status: "pendente",
+          attempts: 0,
+          leaseId: null,
+          leaseUntil: null,
+          lastError: null,
+          nextAttemptAt: new Date(),
+        },
+      });
+      if (!result.count)
+        throw new ConflictException(
+          "Entrega indisponível para nova tentativa. Atualize a lista.",
+        );
+      await tx.jobState.create({
+        data: { key: "reenvio:" + id + ":" + randomUUID(), value: actor.id },
+      });
+    });
+    // Reutiliza a entrega original, inclusive a chave de idempotência e a validação de preferências.
+    waitUntil(
+      this.processDelivery(undefined, id).catch(() =>
+        this.logger.warn("Reenvio pendente para o próximo ciclo."),
+      ),
+    );
+    return { queued: true };
+  }
+
   async tick() {
     const failures: string[] = [];
     for (const [name, fn] of [
@@ -1061,6 +1275,13 @@ export class WorkerService {
       if (!(await this.processDelivery(failures))) break;
       deliveries++;
     }
+    const key = "fila:ultimo-ciclo";
+    const value = failures.join(",");
+    await this.db.jobState.upsert({
+      where: { key },
+      create: { key, value },
+      update: { value, updatedAt: new Date() },
+    });
     return { campaigns, deliveries, failures };
   }
 }

@@ -35,6 +35,7 @@ O PostgreSQL de notificações deve ser independente do schema da Auth e do sche
 
 - Caixa de entrada: cada usuário autenticado acessa e marca apenas suas próprias notificações. A categoria pode ser configurada no perfil.
 - Campanhas: o admin cria rascunho, escolhe um dos ícones disponíveis (o escudo da Brava é o padrão), agenda, segmenta por associação/plano/setor e acompanha o processamento. O público é consultado no momento do disparo. `Público processado` não significa que todos os canais foram entregues; acompanhe as contagens por canal. O cancelamento interrompe envios futuros; uma mensagem já entregue não pode ser recolhida.
+- Para novas publicações de eventos, a Core informa os planos permitidos. Uma lista vazia inclui todos os cadastrados elegíveis. Uma lista preenchida limita o aviso aos sócios regulares daqueles planos. O envio respeita as preferências de cada conta. Caravanas continuam restritas a sócios. O público das campanhas manuais continua sob controle do Admin.
 - Os avisos automáticos cobrem a publicação de eventos e caravanas, o bolão, o vencimento individual em 10 dias, 5 dias e no dia, além da liberação do ingresso no dia da atividade. O calendário segue o horário de Brasília.
 
 ### Destinos e bolão
@@ -54,6 +55,16 @@ Os avisos do bolão usam o grupo de atividades, no sino e no push, e abrem `/app
 O Fan usa **Perfil → Preferências de notificações**. Marque pelo menos uma categoria de push e toque em **Ativar notificações**. O app solicita a permissão no clique e envia a inscrição e as quatro preferências em `POST /me/notificacoes/dispositivos`. O campo opcional `items` segue o contrato de `POST /me/notificacoes/preferencias`. Se enviado, o servidor salva a assinatura e as preferências em uma transação. Desativar um aparelho mantém as escolhas da conta para os outros dispositivos. No iPhone e iPad, abra o app pelo ícone adicionado à Tela de Início.
 
 Para a instalação local, `VAPID_PUBLIC_KEY` e `VAPID_PRIVATE_KEY` já foram geradas em `.env.local`. Para outros ambientes, gere um par próprio com `npx web-push generate-vapid-keys`, guarde a chave privada apenas no servidor e preencha também `VAPID_SUBJECT` com um contato/URL válido. Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` e `SMTP_FROM` conforme o provedor escolhido. Não há envio real de e-mail enquanto o SMTP não estiver configurado.
+
+## Disparo imediato e recuperação
+
+Quando a Core disponibiliza o ingresso de um jogo, publica um evento ou caravana ou confirma créditos do bolão, ela chama `POST /internal/jobs/imediato`. O cabeçalho `x-notifications-key` usa `NOTIFICATIONS_INTERNAL_SECRET` do mesmo ambiente. O corpo contém `tipo` e `id`, mais `publicadoEm` em ISO UTC para eventos e caravanas. O serviço consulta os dados na Core. A requisição não transporta PDF, texto livre nem destinatários. HTTP 202 indica aceite para processamento.
+
+O botão **Enviar agora** do Admin também dispara o processamento após salvar a campanha. Rascunhos, envios futuros, vencimentos, liberação diária do QR Code e abertura ou fechamento do bolão seguem o agendamento. A tentativa imediata prioriza o sino e o push. O e-mail continua na fila.
+
+O processamento em segundo plano usa `waitUntil` nas funções da Vercel. O envio tenta até cinco dispositivos por lote em paralelo e limita o início de novos lotes por tempo. Mantenha o GitHub Actions habilitado para recuperar operações interrompidas, processar o restante do público e repetir entregas pendentes. A confirmação à Core registra a persistência do aviso. O status de envio do push indica aceite pelo provedor, sem confirmar visualização no celular. A fila abandona uma entrega após cinco tentativas com erro.
+
+Publique primeiro Notificações e depois a Core. Não há migration nova para o disparo imediato. Na Core, o destino padrão é `https://notifications.bravailha.com.br` em Production e `https://dev-notifications.bravailha.com.br` em Preview. Confira `BRAVA_API_URL`, `AUTH_API_URL`, `FAN_APP_URL` e os segredos de cada ambiente em Notificações. Para desenvolvimento local, defina `NOTIFICATIONS_SERVICE_URL=http://127.0.0.1:3002` na Core. O segredo do agendador continua separado.
 
 ## Publicação e agendador
 
@@ -97,3 +108,10 @@ Aplique `npm run prisma:deploy` no banco de notificações e gere o cliente Pris
 O usuário escolhe as categorias em Perfil → Preferências de notificações e ativa o dispositivo novamente, inclusive se já usava VAPID. A API confere a inscrição no OneSignal e só persiste os IDs necessários, sem token do navegador. Os POSTs autenticados `/me/notificacoes/onesignal`, `/verificar` e `/remover` (os dois últimos sob a mesma rota) registram, conferem e removem o vínculo. O envio é individual pelo ID da inscrição e usa o ID da entrega para deduplicar tentativas. O status enviada indica aceite pelo provedor.
 
 Use `PUSH_PROVIDER=webpush` e as chaves VAPID em desenvolvimento ou para voltar ao fluxo anterior. Nunca reutilize credenciais de produção em preview. Cada domínio requer seu próprio app no OneSignal. Processe a fila pendente antes de mudar de provedor. Entregas antigas destinadas ao provedor anterior são canceladas na execução. O sino e o e-mail independem da troca.
+
+## Acompanhamento no Admin
+
+- `GET /admin/notificacoes/operacao?page=1` retorna o último ciclo concluído pelo agendador, falhas por etapa, total de entregas pendentes ou em processamento e paginadas com falha definitiva. Somente o primeiro ciclo após a publicação inicia o registro. A tela sinaliza intervalos acima de 15 minutos. Um disparo imediato não atualiza o relógio da rotina.
+- `POST /admin/notificacoes/entregas/:id/repetir` aceita somente uma falha definitiva sem envio nem cancelamento. O retorno 202 significa nova tentativa registrada. A entrega original volta à fila com tentativas reiniciadas e é processada imediatamente quando possível. As preferências continuam sendo verificadas. Um conflito devolve 409.
+- Marketing acessa as entregas de campanhas. Diretoria, Capo, Admin técnico e Admin master também acessam avisos individuais. Os resultados omitem destinatários, conteúdo, dispositivos e detalhes técnicos. O identificador do operador e a hora da solicitação ficam em JobState com chave iniciada por `reenvio:`.
+- Na Vercel, confira AUTH_API_URL, BRAVA_API_URL e FAN_APP_URL. Use os domínios oficiais auth, api e areasocio de bravailha.com.br em produção. Em Preview, use os equivalentes com prefixo dev- e um banco separado. A Auth usa NOTIFICATIONS_SERVICE_URL do mesmo ambiente.

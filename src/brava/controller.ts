@@ -21,7 +21,13 @@ import { SkipThrottle } from "@nestjs/throttler";
 import { NotificationService } from "./notification.service";
 import { Db } from "./db";
 import { WorkerService } from "./worker.service";
-import { AdminGuard, AuthMailGuard, JobGuard, UserGuard } from "./security";
+import {
+  AdminGuard,
+  AuthMailGuard,
+  CoreGuard,
+  JobGuard,
+  UserGuard,
+} from "./security";
 import {
   campaignSchema,
   preferenceSchema,
@@ -43,7 +49,10 @@ const idSchema = z.string().uuid();
 @UseGuards(UserGuard)
 @Controller()
 export class NotificationsController {
-  constructor(private readonly service: NotificationService) {}
+  constructor(
+    private readonly service: NotificationService,
+    private readonly worker: WorkerService,
+  ) {}
   @Get("me/notificacoes")
   @ApiOperation({ summary: "Listar minhas notificações e quantidade não lida" })
   inbox(@Req() req: any, @Query("page") page?: string) {
@@ -136,6 +145,22 @@ export class NotificationsController {
       parse(z.enum(["eventos", "caravanas"]), destination),
     );
   }
+  @Get("admin/notificacoes/operacao")
+  @UseGuards(AdminGuard)
+  operation(@Req() req: any, @Query("page") page?: string) {
+    return this.worker.operation(
+      req.identity.rolesAdmin,
+      parse(pageSchema, page),
+    );
+  }
+
+  @Post("admin/notificacoes/entregas/:id/repetir")
+  @UseGuards(AdminGuard)
+  @HttpCode(202)
+  retry(@Req() req: any, @Param("id") id: string) {
+    return this.worker.retryFailed(parse(idSchema, id), req.identity);
+  }
+
   @Get("admin/notificacoes/:id")
   @UseGuards(AdminGuard)
   campaign(@Param("id") id: string) {
@@ -143,13 +168,20 @@ export class NotificationsController {
   }
   @Post("admin/notificacoes")
   @UseGuards(AdminGuard)
-  create(@Req() req: any, @Body() body: unknown) {
+  async create(@Req() req: any, @Body() body: unknown) {
     const input = parse(
       campaignSchema.extend({ publicar: z.boolean() }).strict(),
       body,
     );
     const { publicar, ...campaign } = input;
-    return this.service.createCampaign(req.identity.id, campaign, publicar);
+    const saved = await this.service.createCampaign(
+      req.identity.id,
+      campaign,
+      publicar,
+    );
+    if (publicar && !campaign.scheduledAt)
+      this.worker.dispatch({ tipo: "campanha", id: saved.id });
+    return saved;
   }
   @Put("admin/notificacoes/:id")
   @UseGuards(AdminGuard)
@@ -162,7 +194,7 @@ export class NotificationsController {
   @Post("admin/notificacoes/:id/programar")
   @HttpCode(200)
   @UseGuards(AdminGuard)
-  schedule(@Param("id") id: string, @Body() body: unknown) {
+  async schedule(@Param("id") id: string, @Body() body: unknown) {
     const input = parse(
       z
         .object({
@@ -171,7 +203,12 @@ export class NotificationsController {
         .strict(),
       body,
     );
-    return this.service.schedule(parse(idSchema, id), input.scheduledAt);
+    const saved = await this.service.schedule(
+      parse(idSchema, id),
+      input.scheduledAt,
+    );
+    if (!input.scheduledAt) this.worker.dispatch({ tipo: "campanha", id });
+    return saved;
   }
   @Post("admin/notificacoes/:id/cancelar")
   @HttpCode(200)
@@ -185,6 +222,31 @@ export class NotificationsController {
 @SkipThrottle()
 export class JobsController {
   constructor(private readonly worker: WorkerService) {}
+  @Post("imediato")
+  @HttpCode(202)
+  @UseGuards(CoreGuard)
+  immediate(@Body() body: unknown) {
+    const input = parse(
+      z.union([
+        z
+          .object({
+            tipo: z.enum(["ingresso-jogo", "resultado-bolao"]),
+            id: z.uuid(),
+          })
+          .strict(),
+        z
+          .object({
+            tipo: z.enum(["evento", "caravana"]),
+            id: z.uuid(),
+            publicadoEm: z.iso.datetime(),
+          })
+          .strict(),
+      ]),
+      body,
+    );
+    this.worker.dispatch(input);
+    return { accepted: true };
+  }
   @Get("check")
   @UseGuards(JobGuard)
   @ApiOperation({

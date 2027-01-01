@@ -69,6 +69,8 @@ test("mantém a chave de idempotência no reenvio e nunca usa segmentos", async 
     const body = JSON.parse(String(init?.body));
     expect(body.include_subscription_ids).toEqual(["sub"]);
     expect(body.included_segments).toBeUndefined();
+    expect(body.headings).toEqual({ en: notice.title, pt: notice.title });
+    expect(body.contents).toEqual({ en: notice.message, pt: notice.message });
     expect(body.idempotency_key).toBe("entrega");
     expect(body.url).toBe(config.url + "/app/ingressos");
   }
